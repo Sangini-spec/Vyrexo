@@ -86,10 +86,4 @@ The tool boundary matters too: the model decides when search is useful, while th
 - **Pretending the model remembers everything:** unsafe. Memory must come from retrievable conversation history; if the relevant history is unavailable, the agent should say so.
 - **Running all six agents for every request:** unnecessary overhead for a simple question. The engineering workflow should be invoked only when the task warrants planning, implementation, execution, testing, review, and documentation.
 
-## What we would improve with another week
 
-Prioritise the challenge's evaluation cases: durable, timestamped conversation storage; retrieval by date, topic, and entity; source-aware web search with links and publication dates; and an explicit "then versus now" answer format. Add tests for follow-up references, stale pricing, conflicting sources, missing history, and questions that do not need search. Measure time to first response, total latency, retrieval accuracy, citation coverage, and answer correctness.
-
-The guiding principle is simple: **remember what the user actually said, search when the world may have changed, and be transparent about what the evidence can and cannot support.**
-
-Vyrexo starts as a conversation, becomes a researcher when the answer needs fresh evidence, and can become a coordinated engineering team when the user asks it to build. The same interface connects all three modes.
