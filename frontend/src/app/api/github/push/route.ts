@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { collectProjectExportData, ProjectExportFile } from "@/lib/project-export";
+import { requireBuildAccess } from "@/lib/access-control/guard";
 
 interface PushRequestBody {
   repo: string;
@@ -170,6 +171,10 @@ async function commitTreeToBranch(params: {
 }
 
 export async function POST(request: NextRequest) {
+  const buildGate = await requireBuildAccess(request, "/api/github/push", "github");
+  if (!buildGate.allowed) {
+    return buildGate.response;
+  }
   try {
     const body: PushRequestBody = await request.json();
     const rawRepo = body.repo ? body.repo.trim() : "";
@@ -197,6 +202,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    await buildGate.consumeQuota();
     const ghHeaders = {
       Authorization: `Bearer ${token}`,
       Accept: "application/vnd.github+json",

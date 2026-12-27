@@ -706,9 +706,7 @@ export function ConnectProjectModal({
                 type="file"
                 ref={folderInputRef}
                 onChange={handleFolderInputChange}
-                // @ts-ignore
-                webkitdirectory=""
-                directory=""
+                {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
                 multiple
                 className="hidden"
               />

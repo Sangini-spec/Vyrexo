@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import { authFetch } from "@/lib/access-control/client";
 import type { LiveTestReport } from "@/lib/testing/playwright-runner";
 import type { AutonomousRepairSessionResult, OrchestratorWorkflowState } from "@/lib/testing/repair-loop";
 
@@ -35,7 +36,7 @@ export function TestingTab({ sessionId = "default", previewUrl }: TestingTabProp
     let isMounted = true;
     async function loadReport() {
       try {
-        const res = await fetch(`/api/testing?sessionId=${encodeURIComponent(sessionId)}`);
+        const res = await authFetch(`/api/testing?sessionId=${encodeURIComponent(sessionId)}`);
         if (res.ok) {
           const data = await res.json();
           if (isMounted && data.hasReport) {
@@ -57,7 +58,7 @@ export function TestingTab({ sessionId = "default", previewUrl }: TestingTabProp
     setStateMessage("Launching live application and preparing Playwright test runner...");
 
     try {
-      const res = await fetch("/api/testing", {
+      const res = await authFetch("/api/testing", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

@@ -56,6 +56,9 @@ import {
   isConversationalWithdrawalCommand,
   formatConversationalWithdrawalMessage,
   analyzeWholeSentenceSemantics,
+  detectExplicitRenameIntent,
+  hasExplicitNewProjectIntent,
+  sanitizeProjectBrandName,
 } from "@/lib/project-spec";
 import { getChariotConfig, chatWithChariot } from "@/lib/ai-provider-config";
 import { detectEmotionFromContext } from "@/lib/emotion-detector";
@@ -74,6 +77,12 @@ import {
   type UserProfile,
 } from "@/lib/user-profile";
 import { getServerUserProfile, setServerUserProfile } from "@/lib/server-profile-store";
+import {
+  enforceOpenRateLimit,
+  logApiUsage,
+  requireBuildAccess,
+} from "@/lib/access-control/guard";
+import { RATE_POLICIES } from "@/lib/access-control/rate-limit";
 import fs from "fs";
 import path from "path";
 
@@ -995,7 +1004,88 @@ I have launched **${targetTitle}** in your **Preview** tab!
 }
 
 /**
- * Detects the active project context from user text and recent chat history
+ * Uses Gemini (fast 2.8s budget) to generate a concise, real, product-grade application name
+ * from the FULL user paragraph and conversation history — like Claude Code or AI Studio.
+ * Falls back cleanly to the hardened deterministic name extractor.
+ */
+async function suggestSmartProjectNameWithLLM(
+  text: string,
+  history: Array<{ role: string; content: string }>,
+  fallbackName: string
+): Promise<string> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return fallbackName;
+
+  try {
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    });
+    const historySnippet = (history || [])
+      .slice(-10)
+      .map((h) => `${h.role === "user" ? "User" : "Rex"}: ${(h.content || "").slice(0, 400)}`)
+      .join("\n");
+
+    const prompt = `Invent ONE short, crisp, memorable real product/brand name (1-2 words, PascalCase or Title Case, e.g., "NightShift Care", "VelvetNote", "PulseFit", "BarbieShows", "OrbitDesk") for the application described below.
+
+Read the ENTIRE message and conversation carefully — never use filler words from the start of the sentence (NEVER "AbsolutelyIdea", "NameSomething", "IWant", "NeedChange", "NewApp", "WebApplication").
+If the user explicitly named their app (e.g., "called Foo" or "named Bar"), return that EXACT name.
+Reply with ONLY the name, nothing else.
+
+${historySnippet ? `Conversation context:\n${historySnippet}\n\n` : ""}Latest message:
+"""
+${text.slice(0, 2000)}
+"""`;
+
+    const aiPromise = ai.models.generateContent({
+      model: "gemini-3.8-flash",
+      contents: prompt,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        temperature: 0.3,
+      },
+    });
+    const timeoutPromise = new Promise<null>((_, reject) =>
+      setTimeout(() => reject(new Error("name-timeout")), 2800)
+    );
+    const res = await Promise.race([aiPromise, timeoutPromise]);
+    const raw = (res?.text || "").split("\n")[0]?.trim() || "";
+    const sanitized = sanitizeProjectBrandName(raw);
+    if (sanitized && sanitized.length >= 2) {
+      return sanitized;
+    }
+  } catch {
+    // Graceful instant fallback to deterministic extractor
+  }
+  return fallbackName;
+}
+
+/**
+ * Resolves the active project title for a session from memory or disk metadata.
+ */
+function getActiveSessionProjectTitle(sessionId?: string): string | undefined {
+  if (!sessionId) return undefined;
+  ensureSessionWorkspaceMaterialized(sessionId);
+  const existingProj = getSessionProject(sessionId);
+  const connectedProj = getSessionConnectedProject(sessionId);
+  let activeTitle = connectedProj?.name || existingProj?.title;
+  if (!activeTitle) {
+    try {
+      const metaPath = path.join(getWorkspaceDir(sessionId), "project-meta.json");
+      if (fs.existsSync(metaPath)) {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+        if (meta?.title) activeTitle = meta.title;
+      }
+    } catch {}
+  }
+  if (!activeTitle) return undefined;
+  const trimmed = String(activeTitle).trim();
+  if (!trimmed || /^session-\d+$/i.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/**
+ * Detects the active project context and build mode from user text, full chat history, and existing workspace state.
  */
 function detectProjectContext(
   text: string,
@@ -1004,46 +1094,61 @@ function detectProjectContext(
 ): {
   type: "room_canvas" | "investment_advisor" | "ecommerce" | "cosmetics_ecommerce" | "calculator" | "custom";
   title: string;
+  buildMode: "new_build" | "iterate_existing" | "rename_project";
+  renameFrom?: string;
+  renameTo?: string;
+  hasAdditionalChanges?: boolean;
+  hasExplicitName?: boolean;
   planSteps: Array<{ agent_name: string; description: string; files: string[] }>;
   files: Array<{ path: string; category: string; agent: string; tool: string; message: string; content: string }>;
 } {
-  // Check if this is an incremental edit or product-level iteration on an already-active project in this session
-  const isIncrementalEdit =
-    /^\s*(?:(?:hey\s+rex|rex|please|can\s+you|could\s+you|i\s+want\s+you\s+to|let's|lets)\s+)*(add|modify|update|refactor|edit|remove|fix|change|include|insert|implement|tweak|set|make|improve|enhance|expand|upgrade|extend|elevate|refine|redesign|polish|integrate|support|take|keep\s+working|continue\s+building|iterate|work\s+on|use|switch|replace|restyle)\b/i.test(
-      text.trim()
-    ) ||
-    /\b(make\s+(the\s+)?changes?|use\s+(some\s+)?(other|another|different|new|better|modern|dark|light)\s+(theme|ui|design|style|colors?|palette|layout|elements?|components?)|don'?t\s+like\s+the\s+(ui|design|theme|look|layout|style|colors?)|change\s+the\s+(ui|theme|design|style|layout|colors?|elements?)|update\s+the\s+(ui|theme|design|style|layout|elements?|app|application)|redesign\s+(the|it|this)|add\s+a?\s*features?|take\s+(it|this|the\s+project|the\s+app)\s+to|entire\s+product\s+level|full\s+product\s+level|product\s+level|improve\s+(the|this)\s+(project|app|application|ui|code)|keep\s+working\s+on\s+(it|this|that|the\s+project))\b/i.test(
-      text.trim()
-    );
-  if (isIncrementalEdit && sessionId) {
-    ensureSessionWorkspaceMaterialized(sessionId);
-    const existingProj = getSessionProject(sessionId);
-    const connectedProj = getSessionConnectedProject(sessionId);
-    let activeTitle = connectedProj?.name || existingProj?.title;
-    if (!activeTitle) {
-      try {
-        const metaPath = path.join(getWorkspaceDir(sessionId), "project-meta.json");
-        if (fs.existsSync(metaPath)) {
-          const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
-          if (meta?.title) activeTitle = meta.title;
-        }
-      } catch {}
-    }
-    if (activeTitle) {
+  const renameIntent = detectExplicitRenameIntent(text);
+  const wantsBrandNew = hasExplicitNewProjectIntent(text);
+  const activeTitle = getActiveSessionProjectTitle(sessionId);
+  const hasWorkspaceFiles = sessionId ? getSessionWorkspaceFiles(sessionId).length > 0 : false;
+  const hasActiveProject = Boolean(activeTitle || hasWorkspaceFiles);
+
+  // 1. Existing project ALWAYS defaults to rename or iterate in place unless user explicitly asks for a brand-new app from scratch
+  if (hasActiveProject && !wantsBrandNew) {
+    const resolvedActiveTitle = activeTitle || "Active Project";
+    if (renameIntent?.isRename && renameIntent.toName) {
+      const fromLabel = renameIntent.fromName || resolvedActiveTitle;
+      const toLabel = renameIntent.toName;
       return {
         type: "custom",
-        title: activeTitle,
+        title: toLabel,
+        buildMode: "rename_project",
+        renameFrom: fromLabel,
+        renameTo: toLabel,
+        hasAdditionalChanges: renameIntent.hasAdditionalChanges,
+        hasExplicitName: true,
         planSteps: [
-          { agent_name: "planner", description: `Analyze iterative product requirements for "${activeTitle}"`, files: ["src/components/App.tsx", "src/types/index.ts"] },
-          { agent_name: "coder", description: `Evolve and expand "${activeTitle}" codebase via Claude Sonnet 5.5 (claude-sonnet-5-5)`, files: ["src/components/App.tsx", "src/types/index.ts", "package.json"] },
-          { agent_name: "executor", description: `Re-bundle via Bun build and verify compilation integrity`, files: ["package.json", "dist/App.js"] },
-          { agent_name: "reviewer", description: `Verify updated components and zero-conflict bundle state`, files: ["src/components/App.tsx"] },
-          { agent_name: "tester", description: `Execute automated unit & acceptance test suite`, files: ["tests/app.test.ts"] },
-          { agent_name: "documenter", description: `Synchronize README documentation`, files: ["README.md"] },
+          { agent_name: "planner", description: `Target existing project "${fromLabel}" for in-place rename to "${toLabel}"`, files: ["src/components/App.tsx", "package.json", "index.html"] },
+          { agent_name: "coder", description: `Update brand references in place across existing files to "${toLabel}"`, files: ["src/components/App.tsx", "package.json", "README.md"] },
+          { agent_name: "executor", description: `Re-bundle existing workspace via Bun build`, files: ["dist/App.js"] },
+          { agent_name: "reviewer", description: `Verify naming consistency with zero features lost`, files: ["src/components/App.tsx"] },
+          { agent_name: "tester", description: `Re-run automated unit test suite`, files: ["tests/app.test.ts"] },
+          { agent_name: "documenter", description: `Synchronize README.md and session title to "${toLabel}"`, files: ["README.md"] },
         ],
         files: [],
       };
     }
+
+    return {
+      type: "custom",
+      title: resolvedActiveTitle,
+      buildMode: "iterate_existing",
+      hasExplicitName: true,
+      planSteps: [
+        { agent_name: "planner", description: `Analyze iterative product requirements for "${resolvedActiveTitle}"`, files: ["src/components/App.tsx", "src/types/index.ts"] },
+        { agent_name: "coder", description: `Evolve and update "${resolvedActiveTitle}" codebase in place via Claude Sonnet 5.5`, files: ["src/components/App.tsx", "src/types/index.ts", "package.json"] },
+        { agent_name: "executor", description: `Re-bundle via Bun build and verify compilation integrity`, files: ["package.json", "dist/App.js"] },
+        { agent_name: "reviewer", description: `Verify updated components and zero-conflict bundle state`, files: ["src/components/App.tsx"] },
+        { agent_name: "tester", description: `Execute automated unit & acceptance test suite`, files: ["tests/app.test.ts"] },
+        { agent_name: "documenter", description: `Synchronize README documentation`, files: ["README.md"] },
+      ],
+      files: [],
+    };
   }
 
   const userHistoryOnly = history
@@ -1057,6 +1162,8 @@ function detectProjectContext(
     return {
       type: "custom",
       title: "Flowstate OS — Deep Work & Cognitive Productivity Operating System",
+      buildMode: "new_build",
+      hasExplicitName: true,
       planSteps: [
         { agent_name: "planner", description: 'Architect Flowstate OS (Focus Engine, Sprint Matrix, Web Audio Soundscape, Scratchpad)', files: ["src/components/App.tsx", "src/types/index.ts"] },
         { agent_name: "coder", description: 'Synthesize Flowstate OS production components with Web Audio synthesizer and Kanban state', files: ["src/components/App.tsx", "src/types/index.ts", "package.json"] },
@@ -1084,6 +1191,8 @@ function detectProjectContext(
     return {
       type: "custom",
       title: "TaskFlow — Smart To-Do & Productivity Suite",
+      buildMode: "new_build",
+      hasExplicitName: true,
       planSteps: [
         { agent_name: "planner", description: "Architect TaskFlow To-Do List Suite (Task Matrix, Priority Filters, Categories, Subtasks & LocalStorage Persistence)", files: ["src/components/App.tsx", "src/types/index.ts"] },
         { agent_name: "coder", description: "Synthesize TaskFlow interactive To-Do application via Claude Sonnet 5.5 (claude-sonnet-5-5)", files: ["src/components/App.tsx", "src/types/index.ts", "package.json"] },
@@ -1146,14 +1255,18 @@ function detectProjectContext(
     }
   }
 
+  const explicitNameInPrompt =
+    /\b(?:called|named|name is|title is|titled|calling it|name it|project name is|app name is|application name is|brand name is)\s+["'«“‘]?[A-Za-z0-9]/i.test(
+      text
+    ) || Boolean(renameIntent?.isRename && renameIntent.toName);
+
   cleanTitle = cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1);
-  if (!cleanTitle.toLowerCase().includes("app") && !cleanTitle.toLowerCase().includes("system") && !cleanTitle.toLowerCase().includes("platform") && !cleanTitle.toLowerCase().includes("suite") && !cleanTitle.toLowerCase().includes("os") && cleanTitle.length < 25) {
-    cleanTitle = `${cleanTitle} Application`;
-  }
 
   return {
     type: "custom",
     title: cleanTitle,
+    buildMode: "new_build",
+    hasExplicitName: explicitNameInPrompt,
     planSteps: [
       { agent_name: "planner", description: `Architect functional components, UX layout, and state machines for "${cleanTitle}"`, files: ["src/components/App.tsx", "src/types/index.ts"] },
       { agent_name: "coder", description: `Synthesize production-grade TypeScript React code for "${cleanTitle}" via Claude Sonnet 5.5 (claude-sonnet-5-5)`, files: ["src/components/App.tsx", "src/types/index.ts", "package.json"] },
@@ -1170,7 +1283,10 @@ export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
     const rawText: string = body.message || body.text || "";
-    const history: Array<{ role: string; content: string }> = body.history || [];
+    const rawHistory: Array<{ role: string; content: string }> = Array.isArray(body.history) ? body.history : [];
+    const history = rawHistory.slice(-24);
+    const suggestedProjectNameFromClient: string =
+      typeof body.suggestedProjectName === "string" ? sanitizeProjectBrandName(body.suggestedProjectName) : "";
     const rawSessionId: string = (body.sessionId || body.session || "").trim();
     const sessionId: string =
       !rawSessionId || rawSessionId === "default" ? `s_${Date.now().toString(36)}` : rawSessionId;
@@ -1189,7 +1305,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 2. Flexible rate limit check (unrestricted during development & demonstrations)
+    // 2. Open conversational rate limit check (protects normal chat/voice from flooding)
+    const openRateGate = await enforceOpenRateLimit(request, "/api/chat", RATE_POLICIES.chat);
+    if (!openRateGate.allowed) {
+      return openRateGate.response;
+    }
     const rateCheck = checkRateLimit(userId || sessionId);
     if (!rateCheck.allowed) {
       return NextResponse.json(
@@ -1257,18 +1377,46 @@ export async function POST(request: NextRequest) {
 
     // If it's an explicit software build command, incremental code modification, or background execution demand:
     if (isCodingTask) {
+      // CRITICAL BACKEND ENFORCEMENT: Never invoke Claude / Chariot / builder unless build access is approved
+      const buildGate = await requireBuildAccess(request, "/api/chat", "claude-coding");
+      if (!buildGate.allowed) {
+        return buildGate.response;
+      }
+
       const projectData = detectProjectContext(text, history, sessionId);
 
-      // Execute the real autonomous pipeline powered by Claude Sonnet 5.5 (`claude-sonnet-5-5`):
-      // code synthesis, disk writing, bun build, bun test, and live preview verification
+      // For brand-new builds without an explicit user-chosen name, pick a real, memorable product name via LLM
+      let effectiveProjectTitle = projectData.title;
+      if (projectData.buildMode === "new_build" && !projectData.hasExplicitName) {
+        if (suggestedProjectNameFromClient) {
+          effectiveProjectTitle = suggestedProjectNameFromClient;
+        } else {
+          effectiveProjectTitle = await suggestSmartProjectNameWithLLM(text, history, projectData.title);
+        }
+      }
+
+      // Execute the real autonomous pipeline powered by Claude Sonnet 5.5 (`claude-sonnet-5-5`)
+      // or deterministic in-place rename when the user only requested a project rename
       const execResult = await buildAndExecuteProject(
         sessionId,
         text,
-        projectData.title,
+        effectiveProjectTitle,
         undefined,
         projectData.type,
-        history
+        history,
+        {
+          buildMode: projectData.buildMode,
+          renameFrom: projectData.renameFrom,
+          renameTo: projectData.renameTo,
+          hasAdditionalChanges: projectData.hasAdditionalChanges,
+        }
       );
+      await buildGate.consumeQuota();
+
+      const resolvedChatTitle =
+        execResult.renamed || projectData.buildMode === "rename_project"
+          ? execResult.projectTitle
+          : generateChatTitle(text, execResult.projectTitle);
 
       return NextResponse.json({
         ok: true,
@@ -1276,9 +1424,11 @@ export async function POST(request: NextRequest) {
         traceId: routeDecision.traceId,
         routedAgent: routeDecision.agent,
         routedModel: routeDecision.model,
+        buildMode: execResult.buildMode || projectData.buildMode,
+        renamed: Boolean(execResult.renamed),
         projectType: projectData.type,
         projectTitle: execResult.projectTitle,
-        chatTitle: generateChatTitle(text, execResult.projectTitle),
+        chatTitle: resolvedChatTitle,
         planSteps: execResult.planSteps,
         files: execResult.files,
         compilation: execResult.compilation,
@@ -1292,6 +1442,11 @@ export async function POST(request: NextRequest) {
 
     // SCENARIO A.5: Internal Workspace Terminal / Build / Unit Test Execution via Conversational Interface
     if (intent.isWorkspaceTerminalCommand) {
+      const buildGate = await requireBuildAccess(request, "/api/chat", "workspace-terminal");
+      if (!buildGate.allowed) {
+        return buildGate.response;
+      }
+      await buildGate.consumeQuota();
       const wsDir = getWorkspaceDir(sessionId);
       const action = intent.workspaceTerminalAction || "both";
       const compileRes = action === "build" || action === "both" ? await compileWorkspace(wsDir) : null;
@@ -1326,6 +1481,11 @@ export async function POST(request: NextRequest) {
 
     // SCENARIO B: On-Demand Autonomous Testing & Verification
     if (intent.isExplicitTestRequest) {
+      const buildGate = await requireBuildAccess(request, "/api/chat", "autonomous-testing");
+      if (!buildGate.allowed) {
+        return buildGate.response;
+      }
+      await buildGate.consumeQuota();
       const connectedProj = getSessionConnectedProject(sessionId);
       const activeProj = getSessionProject(sessionId);
       const projectTitle = connectedProj?.name || activeProj?.title || "Vyrexo Application";
@@ -1427,6 +1587,11 @@ You can interact directly with the running application anytime in the **Preview*
 
     // SCENARIO C: Natural Language Browser Automation Task
     if (intent.isBrowserTask) {
+      const buildGate = await requireBuildAccess(request, "/api/chat", "browser-automation");
+      if (!buildGate.allowed) {
+        return buildGate.response;
+      }
+      await buildGate.consumeQuota();
       let query = text
         .replace(/^(hey rex|rex|can you|could you|please)\s+/i, "")
         .replace(/^(open\s+(my\s+|the\s+)?browser\s+(and\s+|to\s+)?(search\s+for|look\s+for|browse|find)?)/i, "")
@@ -1523,6 +1688,11 @@ ${snippet.slice(0, 400)}...
 
     // SCENARIO D: Local Terminal & Computer Execution
     if (intent.isLocalTerminalRequest) {
+      const buildGate = await requireBuildAccess(request, "/api/chat", "local-agent");
+      if (!buildGate.allowed) {
+        return buildGate.response;
+      }
+      await buildGate.consumeQuota();
       const localHealth = await checkLocalAgentHealth();
       const connectedProj = getSessionConnectedProject(sessionId);
       const projectPath = connectedProj?.path || getWorkspaceDir(sessionId);
@@ -1634,6 +1804,17 @@ The local development server is active on your machine!`;
       } else if (/cosmetics|fixed: real e-commerce/i.test(intent.reply)) {
         updateSessionProjectType(sessionId, "cosmetics_ecommerce");
       }
+      await logApiUsage({
+        userId: openRateGate.identity.userId,
+        email: openRateGate.identity.email,
+        route: "/api/chat",
+        method: "POST",
+        tier: "chat",
+        provider: "fast-conversation",
+        statusCode: 200,
+        allowed: true,
+        quotaCost: 0,
+      });
       return NextResponse.json({
         ok: true,
         isTask: false,

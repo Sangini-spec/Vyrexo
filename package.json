@@ -7,14 +7,16 @@
   ],
   "scripts": {
     "dev": "npm run dev --workspace=frontend",
-    "build": "npm run build --workspace=frontend && node scripts/postbuild.cjs",
+    "build": "NEXT_TELEMETRY_DISABLED=1 NODE_ENV=production ./frontend/node_modules/.bin/next build frontend && node scripts/postbuild.cjs",
     "start": "npm run start --workspace=frontend",
     "lint": "npm run lint --workspace=frontend",
     "agent": "node packages/local-agent/bin/agent.cjs"
   },
   "dependencies": {
+    "@types/qrcode": "^1.5.6",
     "jszip": "^3.10.2",
     "next": "^15.1.0",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "ws": "^8.18.0"

@@ -10,8 +10,11 @@ import {
   type AgentRole,
   type ToolName,
 } from "@/lib/security/governance";
+import { requireAdminSession } from "@/lib/access-control/guard";
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const sess = await requireAdminSession(request);
+  if (!sess.allowed) return sess.response;
   const snapshot = getObservabilitySnapshot();
   const evaluation = runSecurityGovernanceEvaluation();
 
@@ -45,6 +48,8 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
+  const sess = await requireAdminSession(request);
+  if (!sess.allowed) return sess.response;
   try {
     const body = await request.json().catch(() => ({}));
     const action = (body.action as string) || "evaluate";

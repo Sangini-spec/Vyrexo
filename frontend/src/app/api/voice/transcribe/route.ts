@@ -1,5 +1,7 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
+import { enforceOpenRateLimit } from "@/lib/access-control/guard";
+import { RATE_POLICIES } from "@/lib/access-control/rate-limit";
 
 let genAI: GoogleGenAI | null = null;
 function getGenAI(): GoogleGenAI | null {
@@ -11,7 +13,9 @@ function getGenAI(): GoogleGenAI | null {
   return genAI;
 }
 
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
+  const rateGate = await enforceOpenRateLimit(req, "/api/voice/transcribe", RATE_POLICIES.voice);
+  if (!rateGate.allowed) return rateGate.response;
   try {
     const body = await req.json();
     const { audio, mimeType = "audio/webm" } = body;

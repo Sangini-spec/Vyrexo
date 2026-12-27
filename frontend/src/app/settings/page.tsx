@@ -5,6 +5,7 @@ export const dynamic = "force-dynamic";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/auth-context";
+import { isSoleAdminEmail } from "@/lib/access-control/types";
 import { ThemeToggle } from "@/components/shared/ThemeToggle";
 import { VyrexoLogo } from "@/components/shared/VyrexoLogo";
 import {
@@ -116,7 +117,7 @@ const RESPONSE_STYLE_SNIPPETS = [
 ];
 
 export default function SettingsPage() {
-  const { user, loading, signOut } = useAuth();
+  const { user, loading, signOut, accessState, isAdmin } = useAuth();
   const router = useRouter();
 
   const [activeTab, setActiveTab] = useState<"profile" | "voice">("profile");
@@ -581,6 +582,50 @@ export default function SettingsPage() {
               </p>
             </div>
 
+            {/* Read-only Build Access Status */}
+            <div className="p-4 rounded-xl border border-[var(--border2)] bg-[var(--surface)] flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 text-xs">
+                <div className="font-semibold text-[var(--text)]">
+                  Build Access Status:{" "}
+                  <span
+                    className={
+                      accessState?.canBuild
+                        ? "text-emerald-500"
+                        : accessState?.buildAccessStatus === "PENDING"
+                        ? "text-amber-500"
+                        : "text-[var(--text3)]"
+                    }
+                  >
+                    {isAdmin || isSoleAdminEmail(user.email)
+                      ? "Admin (Full Access)"
+                      : accessState?.canBuild
+                      ? "Approved"
+                      : accessState?.buildAccessStatus === "PENDING"
+                      ? "Pending Review"
+                      : accessState?.buildAccessStatus === "REJECTED"
+                      ? "Declined"
+                      : accessState?.buildAccessStatus === "REVOKED"
+                      ? "Revoked"
+                      : "Standard Chat Only"}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] tabular-nums text-[var(--muted2)]">
+                  Quota: {accessState?.apiQuotaUsed ?? 0} / {accessState?.apiQuotaLimit ?? "∞"}
+                  {accessState?.expiresAt
+                    ? ` · Expires ${new Date(accessState.expiresAt).toLocaleDateString()}`
+                    : ""}
+                </div>
+              </div>
+              {(isAdmin || isSoleAdminEmail(user.email)) && (
+                <a
+                  href="/admin"
+                  className="px-3 py-1.5 rounded-lg border border-[var(--border2)] text-xs font-medium text-[var(--steel)] hover:border-[var(--steel)] transition-colors"
+                >
+                  Open Admin Portal
+                </a>
+              )}
+            </div>
+
             {/* Compact User Summary Card */}
             <div className="p-4 rounded-2xl border border-[var(--border2)] bg-[var(--surface)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3.5">
@@ -668,12 +713,11 @@ export default function SettingsPage() {
                     type="text"
                     value={profile.username}
                     onChange={(e) => {
-                      const nextVal = e.target.value;
-                      setProfile((prev) => {
-                        const updated = { ...prev, username: nextVal };
-                        if (user) saveUserProfile(updated, user.id);
-                        return updated;
-                      });
+                      const updated = { ...profile, username: e.target.value };
+                      setProfile(updated);
+                      if (user) {
+                        saveUserProfile(updated, getCanonicalUserKey(user, user.email) || user.id, user.email);
+                      }
                     }}
                     placeholder="e.g. Sangini"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--border2)] bg-[var(--input)] text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none focus:border-[var(--steel)] transition-colors"
@@ -688,12 +732,11 @@ export default function SettingsPage() {
                     type="text"
                     value={profile.fullName}
                     onChange={(e) => {
-                      const nextVal = e.target.value;
-                      setProfile((prev) => {
-                        const updated = { ...prev, fullName: nextVal };
-                        if (user) saveUserProfile(updated, user.id);
-                        return updated;
-                      });
+                      const updated = { ...profile, fullName: e.target.value };
+                      setProfile(updated);
+                      if (user) {
+                        saveUserProfile(updated, getCanonicalUserKey(user, user.email) || user.id, user.email);
+                      }
                     }}
                     placeholder="e.g. Sangini Tripathi"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--border2)] bg-[var(--input)] text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none focus:border-[var(--steel)] transition-colors"

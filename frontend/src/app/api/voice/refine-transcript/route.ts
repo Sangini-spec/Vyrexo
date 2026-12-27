@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
 import { normalizeSpokenTranscript } from "@/lib/speech-normalizer";
+import { enforceOpenRateLimit } from "@/lib/access-control/guard";
+import { RATE_POLICIES } from "@/lib/access-control/rate-limit";
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -22,6 +24,8 @@ function applyHeuristicCorrections(raw: string): string {
 }
 
 export async function POST(request: NextRequest) {
+  const rateGate = await enforceOpenRateLimit(request, "/api/voice/refine-transcript", RATE_POLICIES.voice);
+  if (!rateGate.allowed) return rateGate.response;
   try {
     const body = await request.json();
     const rawTranscript: string = body.transcript || body.text || "";

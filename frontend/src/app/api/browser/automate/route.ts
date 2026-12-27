@@ -7,6 +7,7 @@ import {
   redactSensitiveData,
   checkToolPermission,
 } from "@/lib/security/governance";
+import { requireBuildAccess } from "@/lib/access-control/guard";
 
 interface BrowserActionStep {
   action: "navigate" | "click" | "type" | "screenshot" | "extract" | "scroll";
@@ -40,6 +41,10 @@ function checkForConsequentialAction(instruction: string): { requiresConfirmatio
 }
 
 export async function POST(req: NextRequest) {
+  const buildGate = await requireBuildAccess(req, "/api/browser/automate", "browser");
+  if (!buildGate.allowed) {
+    return buildGate.response;
+  }
   try {
     const body = await req.json().catch(() => ({}));
     const instruction = (body.instruction as string) || "";
@@ -55,6 +60,7 @@ export async function POST(req: NextRequest) {
 
     // 0. Check tool permission & prompt injection on instruction
     checkToolPermission("gemini-conversation", "browser_automate", { sessionId, userId });
+    await buildGate.consumeQuota();
     const promptCheck = inspectUntrustedInput(instruction, {
       sessionId,
       userId,

@@ -1,7 +1,9 @@
 "use client";
 
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
+import { authFetch, setStoredGuestToken } from "@/lib/access-control/client";
+import type { AccessStateSnapshot } from "@/lib/access-control/types";
 import type { User, Session } from "@supabase/supabase-js";
 
 // Local dev fallback user. Only used when Supabase env vars are absent, so the
@@ -29,6 +31,10 @@ interface AuthContextType {
   user: User | null;
   session: Session | null;
   loading: boolean;
+  accessState: AccessStateSnapshot | null;
+  isAdmin: boolean;
+  canBuild: boolean;
+  refreshAccessState: () => Promise<AccessStateSnapshot | null>;
   signOut: () => Promise<void>;
   continueAsGuest: () => void;
 }
@@ -37,6 +43,10 @@ const AuthContext = createContext<AuthContextType>({
   user: null,
   session: null,
   loading: true,
+  accessState: null,
+  isAdmin: false,
+  canBuild: false,
+  refreshAccessState: async () => null,
   signOut: async () => {},
   continueAsGuest: () => {},
 });
@@ -45,6 +55,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
+  const [accessState, setAccessState] = useState<AccessStateSnapshot | null>(null);
+
+  const refreshAccessState = useCallback(async (): Promise<AccessStateSnapshot | null> => {
+    try {
+      const res = await authFetch("/api/access/status");
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.ok) {
+        const snap = data as AccessStateSnapshot;
+        setAccessState(snap);
+        return snap;
+      }
+    } catch {}
+    return null;
+  }, []);
 
   const continueAsGuest = () => {
     try {
@@ -52,6 +77,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {}
     setUser(GUEST_USER);
     setLoading(false);
+    refreshAccessState();
   };
 
   useEffect(() => {
@@ -85,7 +111,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {}
 
     // Dev fallback: no Supabase configured → log in as a local dev user so the
-    // app is usable locally.
+    // app is usable locally. (DEV_USER is always role='user', never admin.)
     if (!isSupabaseConfigured) {
       setUser(DEV_USER);
       setLoading(false);
@@ -100,21 +126,43 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
 
     // Listen for auth changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(
-      (_event, session) => {
-        setSession(session);
-        setUser(session?.user ?? null);
-        setLoading(false);
-      }
-    );
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setSession(session);
+      setUser(session?.user ?? null);
+      setLoading(false);
+    });
 
     return () => subscription.unsubscribe();
   }, []);
+
+  // Fetch fresh Build Access status whenever user/session changes or window refocuses
+  useEffect(() => {
+    if (loading || !user) return;
+    refreshAccessState();
+
+    const onFocus = () => {
+      refreshAccessState();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [loading, user, session?.access_token, refreshAccessState]);
+
+  // Auto-poll when a Build Access request is pending so approval unlocks automatically
+  useEffect(() => {
+    if (!accessState || accessState.buildAccessStatus !== "PENDING") return;
+    const timer = setInterval(() => {
+      refreshAccessState();
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [accessState?.buildAccessStatus, refreshAccessState]);
 
   const signOut = async () => {
     try {
       localStorage.removeItem("vyrexo_guest");
     } catch {}
+    setStoredGuestToken(null);
     try {
       if (isSupabaseConfigured) {
         await supabase.auth.signOut();
@@ -122,10 +170,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {}
     setUser(null);
     setSession(null);
+    setAccessState(null);
   };
 
   return (
-    <AuthContext.Provider value={{ user, session, loading, signOut, continueAsGuest }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        session,
+        loading,
+        accessState,
+        isAdmin: Boolean(accessState?.isAdmin),
+        canBuild: Boolean(accessState?.canBuild),
+        refreshAccessState,
+        signOut,
+        continueAsGuest,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );

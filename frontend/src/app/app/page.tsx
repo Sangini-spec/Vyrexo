@@ -15,6 +15,10 @@ import { useWebSocket } from "@/hooks/useWebSocket";
 import { useVoice } from "@/hooks/useVoice";
 import { useAudioPlayer, unlockAudioPlayback } from "@/hooks/useAudioPlayer";
 import { useAuth } from "@/lib/auth-context";
+import { BuildAccessRequestCard } from "@/components/access/BuildAccessRequestCard";
+import { TestModeBanner } from "@/components/access/TestModeBanner";
+import { authFetch } from "@/lib/access-control/client";
+import { isSoleAdminEmail, type BuildAccessErrorPayload } from "@/lib/access-control/types";
 import type { ServerMessage } from "@/lib/ws-protocol";
 import { primeSpeechSynthesis, speakHumanizedText, playActiveListeningHum } from "@/lib/voice-synthesizer";
 import { detectEmotionFromContext, getEmotionStateMeta, type EmotionTone } from "@/lib/emotion-detector";
@@ -561,8 +565,54 @@ const QUICK_ACTIONS: QuickAction[] = [
 ];
 
 export default function App() {
-  const { user, loading, signOut } = useAuth();
+  const { user, loading, signOut, accessState, isAdmin, refreshAccessState } = useAuth();
   const router = useRouter();
+  const [buildAccessPrompt, setBuildAccessPrompt] = useState<BuildAccessErrorPayload | null>(null);
+  const [testModeFeatureKeys, setTestModeFeatureKeys] = useState<string[]>([]);
+  const [hideTestModeBanner, setHideTestModeBanner] = useState(false);
+
+  // Listen for 403 BUILD_ACCESS_REQUIRED / 429 BUILD_QUOTA_EXCEEDED events without blocking chat
+  useEffect(() => {
+    const onBuildAccessRequired = (e: Event) => {
+      const detail = (e as CustomEvent<BuildAccessErrorPayload>).detail;
+      if (detail) {
+        setBuildAccessPrompt(detail);
+        refreshAccessState();
+      }
+    };
+    window.addEventListener("vyrexo-build-access-required", onBuildAccessRequired);
+    return () => window.removeEventListener("vyrexo-build-access-required", onBuildAccessRequired);
+  }, [refreshAccessState]);
+
+  // Auto-dismiss the inline request card once admin approves Build Access
+  useEffect(() => {
+    if (buildAccessPrompt && accessState?.canBuild) {
+      setBuildAccessPrompt(null);
+    }
+  }, [accessState?.canBuild, buildAccessPrompt]);
+
+  // Load IN_TESTING flags only when verified sole-admin 2FA session is active
+  useEffect(() => {
+    let active = true;
+    authFetch("/api/features")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !data?.ok || !data.testModeVisible) {
+          if (active) setTestModeFeatureKeys([]);
+          return;
+        }
+        const testing = Array.isArray(data.features)
+          ? data.features
+              .filter((f: { status?: string }) => f.status === "IN_TESTING")
+              .map((f: { key: string }) => f.key)
+          : [];
+        setTestModeFeatureKeys(testing);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.email, isAdmin]);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
@@ -3623,7 +3673,16 @@ export default function App() {
   // ── Keyboard shortcuts ──────────────────────────────────────
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement) return; // Don't capture when typing
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable ||
+        Boolean(target?.closest?.("input, textarea, select, [contenteditable='true']"))
+      ) {
+        return; // Don't capture when typing in any form field
+      }
 
       if (e.code === "Space") {
         e.preventDefault();
@@ -3803,6 +3862,31 @@ export default function App() {
       )}
 
       <div className="flex-1 flex flex-col min-w-[340px] relative overflow-hidden">
+        {!hideTestModeBanner && testModeFeatureKeys.length > 0 && (
+          <TestModeBanner
+            featureKeys={testModeFeatureKeys}
+            onExitPreview={() => setHideTestModeBanner(true)}
+          />
+        )}
+        {buildAccessPrompt && (
+          <div className="absolute bottom-24 left-1/2 z-40 w-[92%] max-w-md -translate-x-1/2 shadow-2xl">
+            <BuildAccessRequestCard
+              status={accessState?.buildAccessStatus || buildAccessPrompt.status || "NONE"}
+              userEmail={user?.email || null}
+              isGuest={Boolean(accessState?.isGuest || user?.id === "guest-user")}
+              adminComment={accessState?.adminComment ?? buildAccessPrompt.adminComment}
+              isExpired={Boolean(accessState?.isExpired || buildAccessPrompt.isExpired)}
+              quotaExhausted={Boolean(accessState?.quotaExhausted || buildAccessPrompt.quotaExhausted)}
+              apiQuotaUsed={accessState?.apiQuotaUsed ?? buildAccessPrompt.apiQuotaUsed ?? 0}
+              apiQuotaLimit={accessState?.apiQuotaLimit ?? buildAccessPrompt.apiQuotaLimit ?? null}
+              expiresAt={accessState?.expiresAt ?? buildAccessPrompt.expiresAt ?? null}
+              onSubmitted={() => {
+                refreshAccessState();
+              }}
+              onDismiss={() => setBuildAccessPrompt(null)}
+            />
+          </div>
+        )}
         {/* Top Navigation Bar - strictly contained within center area, cannot collide or submerge into right sidebar */}
         <header className="h-12 flex-shrink-0 flex items-center justify-between px-3 border-b border-[var(--border)] bg-[var(--surface)]/80 backdrop-blur-xl z-20 overflow-hidden min-w-0">
           {/* Left: Sidebar toggle + Mode + Connect project */}
@@ -3882,6 +3966,16 @@ export default function App() {
                 <path d="M71.6 99.1l22.8-11.1c3.4-1.7 5.6-5.1 5.6-8.9V20.9c0-3.8-2.2-7.3-5.6-8.9L71.6.9c-4.3-2.1-9.3-.5-11.8 2.8L27.5 33.5 11.3 21.2c-2.4-1.8-5.8-1.6-7.9.5L.6 24.5c-2.4 2.4-.8 6.5 2.5 6.5h.1l20.3 15.8L3.2 62.6h-.1c-3.3 0-4.9 4.1-2.5 6.5l2.8 2.8c2.1 2.1 5.5 2.3 7.9.5L27.5 60l32.3 29.7c1.8 2.4 4.8 3.6 7.8 3.6 1.3 0 2.7-.3 4-1zM71.6 27.8L44.9 46.8l26.7 19v-38z" fill="#007ACC"/>
               </svg>
             </button>
+
+            {(isAdmin || isSoleAdminEmail(user?.email)) && (
+              <a
+                href="/admin"
+                className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-[7px] border border-[var(--border2)] bg-[var(--border)] text-[11px] font-medium text-[var(--steel)] hover:border-[var(--steel)] transition-all flex-shrink-0"
+                title="Admin Test Portal"
+              >
+                Admin
+              </a>
+            )}
 
             <a href="/settings" className="w-[30px] h-[30px] rounded-[7px] border border-[var(--border2)] bg-[var(--border)] flex items-center justify-center hover:border-[var(--steel)] hover:bg-[var(--steel-dim)] transition-all flex-shrink-0 cursor-pointer" title="Settings">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--text4)" strokeWidth="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>

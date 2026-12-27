@@ -12,6 +12,7 @@ import {
 } from "@/lib/project-session-store";
 import { isBlockedLegacySessionId } from "@/lib/session-persistent-storage";
 import { recordCrossUserBlock, checkToolPermission } from "@/lib/security/governance";
+import { requireBuildAccess } from "@/lib/access-control/guard";
 import fs from "fs";
 import path from "path";
 
@@ -86,6 +87,10 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  const buildGate = await requireBuildAccess(request, "/api/deploy", "deploy");
+  if (!buildGate.allowed) {
+    return buildGate.response;
+  }
   const startTime = Date.now();
   try {
     const body = await request.json();
@@ -105,6 +110,7 @@ export async function POST(request: NextRequest) {
     }
 
     checkToolPermission("claude-coding", "project_deploy", { sessionId, userId });
+    await buildGate.consumeQuota();
 
     const steps: DeploymentRecord["steps"] = [];
 

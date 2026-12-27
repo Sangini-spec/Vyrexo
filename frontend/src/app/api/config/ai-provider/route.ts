@@ -7,10 +7,6 @@ import {
   getChariotConfig,
   saveChariotConfig,
   testChariotConnection,
-  getGnaniConfig,
-  saveGnaniConfig,
-  removeGnaniConfig,
-  testGnaniConnection,
   getElevenLabsConfig,
   saveElevenLabsConfig,
   removeElevenLabsConfig,
@@ -20,18 +16,17 @@ import {
   getAnthropicCodingConfig,
   CLAUDE_CODING_MODEL,
 } from "@/lib/claude/coding-agent";
+import { requireAdminSession } from "@/lib/access-control/guard";
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const sess = await requireAdminSession(request);
+  if (!sess.allowed) return sess.response;
   const anthropicConfig = getAnthropicCodingConfig();
   const openAiConfig = getOpenAIConfig();
   const isOpenAiConfigured = Boolean(openAiConfig.openAiApiKey);
 
   const chariotConfig = getChariotConfig();
   const isChariotConfigured = Boolean(chariotConfig.chariotApiKey);
-
-  const gnaniConfig = getGnaniConfig();
-  const isGnaniConfigured = Boolean(gnaniConfig.gnaniApiKey);
-  const gnaniStatus = isGnaniConfigured ? "connected" : "unconfigured";
 
   const elevenConfig = getElevenLabsConfig();
   const isElevenConfigured = Boolean(elevenConfig.elevenLabsApiKey);
@@ -78,11 +73,9 @@ export async function GET() {
     }
   }
 
-  // Hierarchy: Gnani (Tier 1) -> ElevenLabs (Tier 2) -> Gemini (Tier 3)
+  // Hierarchy: ElevenLabs (Primary) -> Google Gemini (Fallback)
   let activeProvider = "gemini";
-  if (isGnaniConfigured) {
-    activeProvider = "gnani";
-  } else if (isElevenConfigured) {
+  if (isElevenConfigured) {
     activeProvider = "elevenlabs";
   } else if (isChariotConfigured) {
     activeProvider = "chariot";
@@ -93,7 +86,7 @@ export async function GET() {
   return NextResponse.json({
     ok: true,
     provider: activeProvider,
-    hierarchy: ["gnani", "elevenlabs", "gemini"],
+    hierarchy: ["elevenlabs", "gemini"],
     codingAgent: {
       provider: anthropicConfig.configured ? "anthropic" : "gemini",
       configured: anthropicConfig.configured,
@@ -103,30 +96,9 @@ export async function GET() {
     },
     conversationalAgent: {
       provider: activeProvider,
-      hierarchy: ["gnani", "elevenlabs", "gemini"],
-      configured: isGnaniConfigured || isElevenConfigured || Boolean(process.env.GEMINI_API_KEY),
-      model: isGnaniConfigured
-        ? gnaniConfig.gnaniModel
-        : isElevenConfigured
-        ? elevenConfig.elevenLabsModel
-        : "gemini-2.5-flash",
-    },
-    gnani: {
-      configured: isGnaniConfigured,
-      status: gnaniStatus,
-      baseUrl: gnaniConfig.gnaniBaseUrl,
-      model: gnaniConfig.gnaniModel,
-      source: gnaniConfig.source,
-      tier: 1,
-      role: "Primary Human-Like Voice Engine (until credits exhausted)",
-      voices: [
-        { id: "adam", name: "Shubham (Adam - Conversational, Expressive Male)", gnaniVoice: "Shubham", status: "active" },
-        { id: "ryan", name: "Avinash (Brian - Rich, Deliberate Male)", gnaniVoice: "Avinash", status: "active" },
-        { id: "george", name: "Devansh (George - Warm, Emotive Male)", gnaniVoice: "Devansh", status: "active" },
-        { id: "ava", name: "Shivani (Rachel - Calm, Empathetic Female)", gnaniVoice: "Shivani", status: "active" },
-        { id: "sonia", name: "Riyaa (Charlotte - Elegant, Warm Female)", gnaniVoice: "Riyaa", status: "active" },
-        { id: "nicole", name: "Vasudha (Nicole - Expressive, Caring Female)", gnaniVoice: "Vasudha", status: "active" },
-      ],
+      hierarchy: ["elevenlabs", "gemini"],
+      configured: isElevenConfigured || Boolean(process.env.GEMINI_API_KEY),
+      model: isElevenConfigured ? elevenConfig.elevenLabsModel : "gemini-2.5-flash",
     },
     elevenlabs: {
       configured: isElevenConfigured,
@@ -135,8 +107,8 @@ export async function GET() {
       characterLimit: elevenCharLimit,
       model: elevenConfig.elevenLabsModel,
       source: elevenConfig.source,
-      tier: 2,
-      role: "First Fallback Voice Engine (activates when Gnani credits exhausted)",
+      tier: 1,
+      role: "Primary Human-Like Voice Engine (until credits/quota exhausted)",
       voices: [
         { id: "adam", name: "Adam (American Male - Conversational, Expressive)", elevenId: "pNInz6obpgDQGcFmaJgB", status: "active" },
         { id: "ryan", name: "Brian (British Male - Rich, Narrative)", elevenId: "nPczCjzI2devNBz1zQrb", status: "active" },
@@ -175,19 +147,18 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
+  const sess = await requireAdminSession(request);
+  if (!sess.allowed) return sess.response;
   try {
     const body = await request.json();
-    const provider = (typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "gnani") as
-      | "gnani"
+    const provider = (typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "elevenlabs") as
       | "elevenlabs"
       | "chariot"
       | "openai";
     const explicitKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
     const apiKey =
       explicitKey ||
-      (provider === "gnani"
-        ? getGnaniConfig().gnaniApiKey || ""
-        : provider === "elevenlabs"
+      (provider === "elevenlabs"
         ? getElevenLabsConfig().elevenLabsApiKey || ""
         : provider === "chariot"
         ? getChariotConfig().chariotApiKey || ""
@@ -196,8 +167,6 @@ export async function POST(request: NextRequest) {
     const model =
       typeof body.model === "string"
         ? body.model.trim()
-        : provider === "gnani"
-        ? "timbre-v3.0"
         : provider === "elevenlabs"
         ? "eleven_turbo_v2_5"
         : provider === "chariot"
@@ -210,9 +179,7 @@ export async function POST(request: NextRequest) {
         {
           ok: false,
           error: `${
-            provider === "gnani"
-              ? "Gnani"
-              : provider === "elevenlabs"
+            provider === "elevenlabs"
               ? "ElevenLabs"
               : provider === "chariot"
               ? "Chariot"
@@ -221,35 +188,6 @@ export async function POST(request: NextRequest) {
         },
         { status: 400 }
       );
-    }
-
-    if (provider === "gnani") {
-      const benchmark = await testGnaniConnection(apiKey, model, baseUrl);
-      if (!benchmark.ok) {
-        return NextResponse.json(
-          {
-            ok: false,
-            error: benchmark.error || "Failed to authenticate with Gnani Vachana API",
-            latencyMs: benchmark.latencyMs,
-          },
-          { status: 400 }
-        );
-      }
-
-      if (!testOnly) {
-        saveGnaniConfig(apiKey, model, baseUrl);
-      }
-
-      return NextResponse.json({
-        ok: true,
-        provider: "gnani",
-        saved: !testOnly,
-        latencyMs: benchmark.latencyMs,
-        model: benchmark.model,
-        message: testOnly
-          ? `Gnani AI connection test successful (${benchmark.latencyMs}ms roundtrip).`
-          : `Gnani AI integrated as primary human-like conversational voice engine (${benchmark.latencyMs}ms roundtrip).`,
-      });
     }
 
     if (provider === "elevenlabs") {
@@ -279,7 +217,7 @@ export async function POST(request: NextRequest) {
         characterLimit: benchmark.characterLimit,
         message: testOnly
           ? `ElevenLabs connection test successful (${benchmark.latencyMs}ms roundtrip).`
-          : `ElevenLabs voice AI integrated as fallback voice synthesis engine (${benchmark.latencyMs}ms roundtrip).`,
+          : `ElevenLabs voice AI integrated as primary voice synthesis engine (${benchmark.latencyMs}ms roundtrip).`,
       });
     }
 
@@ -351,21 +289,16 @@ export async function POST(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
+  const sess = await requireAdminSession(request);
+  if (!sess.allowed) return sess.response;
   try {
     const { searchParams } = new URL(request.url);
-    const provider = searchParams.get("provider") || "gnani";
-    if (provider === "gnani") {
-      removeGnaniConfig();
-      return NextResponse.json({
-        ok: true,
-        message: "Gnani configuration removed. System automatically falls back to ElevenLabs then Google Gemini.",
-      });
-    }
+    const provider = searchParams.get("provider") || "elevenlabs";
     if (provider === "elevenlabs") {
       removeElevenLabsConfig();
       return NextResponse.json({
         ok: true,
-        message: "ElevenLabs configuration removed. System uses Gnani AI primary and Google Gemini fallback.",
+        message: "ElevenLabs configuration removed. System automatically falls back to Google Gemini TTS.",
       });
     }
     if (provider === "openai") {

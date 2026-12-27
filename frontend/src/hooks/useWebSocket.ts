@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ClientMessage, ServerMessage } from "@/lib/ws-protocol";
+import { emitBuildAccessEvent, getAuthHeaders } from "@/lib/access-control/client";
 import {
   speakHumanizedText,
   cancelHumanizedSpeech,
@@ -38,6 +39,9 @@ import {
   formatConversationalWithdrawalMessage,
   isBareSilenceCommand,
   analyzeWholeSentenceSemantics,
+  detectExplicitRenameIntent,
+  hasExplicitNewProjectIntent,
+  sanitizeProjectBrandName,
 } from "@/lib/project-spec";
 import { generateRichDomainFallback } from "@/lib/domain-templates";
 import { detectEmotionFromContext } from "@/lib/emotion-detector";
@@ -187,6 +191,7 @@ export function useWebSocket({ sessionId, userId, onMessage, onAudio }: UseWebSo
   const fallbackActiveRef = useRef(false);
   const chatHistoryBySessionRef = useRef<Record<string, Array<{ role: string; content: string }>>>({});
   const sessionHasProjectRef = useRef<Set<string>>(new Set());
+  const activeProjectTitleBySessionRef = useRef<Record<string, string>>({});
   const activeSpeechCancelRef = useRef<(() => void) | null>(null);
   const activeTtsAbortRef = useRef<AbortController | null>(null);
   const activeChatAbortRef = useRef<AbortController | null>(null);
@@ -621,22 +626,35 @@ export function useWebSocket({ sessionId, userId, onMessage, onAudio }: UseWebSo
             hasProjectInThisSession
           );
 
-        const authHeaders: Record<string, string> = {
+        const mergedHeaders = getAuthHeaders({
           "Content-Type": "application/json",
           ...(effectiveUserId ? { "x-user-id": effectiveUserId } : {}),
-        };
+        });
+        const authHeaders: Record<string, string> = {};
+        mergedHeaders.forEach((v, k) => {
+          authHeaders[k] = v;
+        });
 
-        // When a build was active/recent OR when the sentence mentions "build"/"app"/"running" with multiple clauses,
-        // consult the fast whole-sentence semantic endpoint (/api/intent) so indirect build cancellations and nuanced
-        // guidance questions are understood at the full-sentence level even without pre-programmed phrases.
+        const activeProjectTitle = activeProjectTitleBySessionRef.current[requestSessionId] || "";
+        const localRenameIntent = detectExplicitRenameIntent(effectiveText);
+        const wantsBrandNewProject = hasExplicitNewProjectIntent(effectiveText);
+        let intentBuildMode: "new_build" | "iterate_existing" | "rename_project" | "none" = "none";
+        let smartSuggestedProjectName = "";
+
+        // Consult the fast whole-sentence semantic endpoint (/api/intent) whenever:
+        // - a build is active/recent
+        // - the session already has an active project
+        // - the user asks to build, rename, update, or writes a multi-word paragraph
         if (
           wasBuildingNowOrRecently ||
-          (/\b(build|application|software|project|running)\b/i.test(effectiveText) &&
-            effectiveText.trim().split(/\s+/).length >= 6)
+          hasProjectInThisSession ||
+          Boolean(localRenameIntent?.isRename) ||
+          (/\b(build|application|software|project|running|rename|change|update|redesign|modify|idea)\b/i.test(effectiveText) &&
+            effectiveText.trim().split(/\s+/).length >= 5)
         ) {
           try {
             const intentCtrl = new AbortController();
-            const intentTimer = setTimeout(() => intentCtrl.abort(), 1800);
+            const intentTimer = setTimeout(() => intentCtrl.abort(), 2200);
             const intentRes = await fetch("/api/intent", {
               method: "POST",
               headers: authHeaders,
@@ -645,7 +663,8 @@ export function useWebSocket({ sessionId, userId, onMessage, onAudio }: UseWebSo
                 isCurrentlyBuilding: wasBuildingNowOrRecently,
                 isBuilding: wasBuildingNowOrRecently,
                 hasExistingProject: hasProjectInThisSession,
-                history: sessionHistory.slice(-6),
+                existingProjectTitle: activeProjectTitle || undefined,
+                history: sessionHistory.slice(-24),
               }),
               signal: intentCtrl.signal,
             });
@@ -679,6 +698,16 @@ export function useWebSocket({ sessionId, userId, onMessage, onAudio }: UseWebSo
                 isExplicitBuildCommand = false;
               } else if (intentJson?.intent === "EXECUTE_BUILD" && !sentenceSemantics.isGuidanceOrQuestion) {
                 isExplicitBuildCommand = true;
+                if (
+                  intentJson.buildMode === "new_build" ||
+                  intentJson.buildMode === "iterate_existing" ||
+                  intentJson.buildMode === "rename_project"
+                ) {
+                  intentBuildMode = intentJson.buildMode;
+                }
+                if (typeof intentJson.suggestedProjectName === "string") {
+                  smartSuggestedProjectName = sanitizeProjectBrandName(intentJson.suggestedProjectName);
+                }
               }
             }
           } catch {
@@ -690,36 +719,110 @@ export function useWebSocket({ sessionId, userId, onMessage, onAudio }: UseWebSo
 
         if (isExplicitBuildCommand) {
           emit("agent.building.started", {});
-          const preliminaryTitle = extractProjectName(effectiveText, sessionHistory);
 
-          // Immediately deploy the 6 AI agents in the Task tab so the user sees live progress right away
-          emit("agent.plan.created", {
-            plan: [
-              { agent_name: "planner", description: `Architect system specification & component tree for "${preliminaryTitle}"` },
-              { agent_name: "coder", description: `Synthesize production TypeScript & React modules via Claude Sonnet 5.5` },
-              { agent_name: "executor", description: `Write workspace files and bundle application via Bun build` },
-              { agent_name: "reviewer", description: `Static AST audit for type safety, security & layout invariants` },
-              { agent_name: "tester", description: `Execute automated unit & acceptance test assertions` },
-              { agent_name: "documenter", description: `Generate architectural README & launch live preview` },
-            ],
-          });
-          emit("agent.plan.step.started", {
-            step_index: 0,
-            description: `Planner Agent: Architecting system specification for "${preliminaryTitle}"...`,
-          });
+          const effectiveBuildMode: "new_build" | "iterate_existing" | "rename_project" =
+            localRenameIntent?.isRename && (hasProjectInThisSession || localRenameIntent.fromName || intentBuildMode === "rename_project")
+              ? "rename_project"
+              : intentBuildMode === "rename_project"
+              ? "rename_project"
+              : hasProjectInThisSession && !wantsBrandNewProject
+              ? "iterate_existing"
+              : intentBuildMode === "iterate_existing"
+              ? "iterate_existing"
+              : "new_build";
 
-          const startStatement =
-            `Okay, I am now going to work on your application (**${preliminaryTitle}**). ` +
-            `I have deployed all 6 AI agents (Planner, Coder, Executor, Reviewer, Tester, and Documenter) and will give you live progress updates every 10 to 15 seconds while your project is being built and verified.`;
-          sessionHistory.push({ role: "assistant", content: startStatement });
-          emit("conversation.turn.completed", { text: startStatement });
-          emit("agent.narration", {
-            text: `Working on your application (${preliminaryTitle}) — deploying 6 AI agents...`,
-          });
-          speakNarration(
-            `Okay, I am now going to work on your application. I'm deploying the six AI agents to build ${preliminaryTitle}, and I'll give you updates every 10 to 15 seconds until your live preview is ready.`,
-            "warm"
-          );
+          const preliminaryTitle =
+            effectiveBuildMode === "rename_project"
+              ? localRenameIntent?.toName || smartSuggestedProjectName || extractProjectName(effectiveText, sessionHistory)
+              : effectiveBuildMode === "iterate_existing"
+              ? activeProjectTitle || smartSuggestedProjectName || "your project"
+              : smartSuggestedProjectName || extractProjectName(effectiveText, sessionHistory);
+
+          // Deploy tailored plan steps & announcement matching the real action (rename vs iterate vs new build)
+          if (effectiveBuildMode === "rename_project") {
+            const fromLabel = localRenameIntent?.fromName || activeProjectTitle || "current project";
+            emit("agent.plan.created", {
+              plan: [
+                { agent_name: "planner", description: `Locate "${fromLabel}" and prepare in-place rename to "${preliminaryTitle}"` },
+                { agent_name: "coder", description: `Update brand references in place across existing workspace files` },
+                { agent_name: "executor", description: `Re-bundle existing workspace via Bun build` },
+                { agent_name: "reviewer", description: `Verify naming consistency with all features preserved` },
+                { agent_name: "tester", description: `Re-run automated unit test suite` },
+                { agent_name: "documenter", description: `Update README.md and project title to "${preliminaryTitle}"` },
+              ],
+            });
+            emit("agent.plan.step.started", {
+              step_index: 0,
+              description: `Renaming existing project in place to "${preliminaryTitle}"...`,
+            });
+
+            const renameStartStatement =
+              `Got it — I'm renaming your existing project${fromLabel !== "current project" ? ` (**${fromLabel}**)` : ""} to **${preliminaryTitle}** in place and updating the workspace files without rebuilding from scratch.`;
+            sessionHistory.push({ role: "assistant", content: renameStartStatement });
+            emit("conversation.turn.completed", { text: renameStartStatement });
+            emit("agent.narration", {
+              text: `Renaming existing project to ${preliminaryTitle} in place...`,
+            });
+            speakNarration(
+              `Got it, renaming your existing project to ${preliminaryTitle} in place without rebuilding from scratch.`,
+              "warm"
+            );
+          } else if (effectiveBuildMode === "iterate_existing") {
+            emit("agent.plan.created", {
+              plan: [
+                { agent_name: "planner", description: `Review existing "${preliminaryTitle}" codebase & plan requested changes` },
+                { agent_name: "coder", description: `Apply iterative updates to "${preliminaryTitle}" in place` },
+                { agent_name: "executor", description: `Re-bundle workspace via Bun build` },
+                { agent_name: "reviewer", description: `Verify updated components & preserved features` },
+                { agent_name: "tester", description: `Execute automated unit & acceptance tests` },
+                { agent_name: "documenter", description: `Update README & refresh live preview` },
+              ],
+            });
+            emit("agent.plan.step.started", {
+              step_index: 0,
+              description: `Planner Agent: Reviewing "${preliminaryTitle}" for your requested changes...`,
+            });
+
+            const iterateStartStatement =
+              `Got it — I'm updating your existing project (**${preliminaryTitle}**) in place with your requested changes while keeping everything else intact.`;
+            sessionHistory.push({ role: "assistant", content: iterateStartStatement });
+            emit("conversation.turn.completed", { text: iterateStartStatement });
+            emit("agent.narration", {
+              text: `Updating ${preliminaryTitle} in place with your requested changes...`,
+            });
+            speakNarration(
+              `Got it, updating ${preliminaryTitle} in place with your requested changes.`,
+              "warm"
+            );
+          } else {
+            emit("agent.plan.created", {
+              plan: [
+                { agent_name: "planner", description: `Architect system specification & component tree for "${preliminaryTitle}"` },
+                { agent_name: "coder", description: `Synthesize production TypeScript & React modules via Claude Sonnet 5.5` },
+                { agent_name: "executor", description: `Write workspace files and bundle application via Bun build` },
+                { agent_name: "reviewer", description: `Static AST audit for type safety, security & layout invariants` },
+                { agent_name: "tester", description: `Execute automated unit & acceptance test assertions` },
+                { agent_name: "documenter", description: `Generate architectural README & launch live preview` },
+              ],
+            });
+            emit("agent.plan.step.started", {
+              step_index: 0,
+              description: `Planner Agent: Architecting system specification for "${preliminaryTitle}"...`,
+            });
+
+            const startStatement =
+              `Okay, I am now going to work on your application (**${preliminaryTitle}**). ` +
+              `I have deployed all 6 AI agents (Planner, Coder, Executor, Reviewer, Tester, and Documenter) and will give you live progress updates every 10 to 15 seconds while your project is being built and verified.`;
+            sessionHistory.push({ role: "assistant", content: startStatement });
+            emit("conversation.turn.completed", { text: startStatement });
+            emit("agent.narration", {
+              text: `Working on your application (${preliminaryTitle}) — deploying 6 AI agents...`,
+            });
+            speakNarration(
+              `Okay, I am now going to work on your application. I'm deploying the six AI agents to build ${preliminaryTitle}, and I'll give you updates every 10 to 15 seconds until your live preview is ready.`,
+              "warm"
+            );
+          }
 
           // 12s progress update
           buildProgressTimers.push(
@@ -838,7 +941,7 @@ export function useWebSocket({ sessionId, userId, onMessage, onAudio }: UseWebSo
               message: effectiveText,
               images,
               documents,
-              history: sessionHistory.slice(-10),
+              history: sessionHistory.slice(-24),
               sessionId: requestSessionId,
               userId: effectiveUserId || undefined,
               user_id: effectiveUserId || undefined,
@@ -846,6 +949,7 @@ export function useWebSocket({ sessionId, userId, onMessage, onAudio }: UseWebSo
               forceBuildTask: isExplicitBuildCommand,
               conversationalOnly: isGuidanceOrConversationOnly,
               isCurrentlyBuilding: wasBuildingNowOrRecently,
+              suggestedProjectName: smartSuggestedProjectName || undefined,
             }),
             signal: abortCtrl.signal,
           });
@@ -862,6 +966,23 @@ export function useWebSocket({ sessionId, userId, onMessage, onAudio }: UseWebSo
             return;
           }
           chatData = data;
+
+          // Handle Build Access gate (403/429) cleanly while keeping normal chat open
+          if (
+            data?.code === "BUILD_ACCESS_REQUIRED" ||
+            data?.code === "BUILD_QUOTA_EXCEEDED"
+          ) {
+            emit("agent.building.completed", {});
+            emitBuildAccessEvent(data);
+            const gateReply =
+              data.error ||
+              "App building and Claude coding agents require approval from the admin. You can keep chatting normally anytime.";
+            sessionHistory.push({ role: "assistant", content: gateReply });
+            emit("conversation.turn.completed", { text: gateReply });
+            emit("agent.narration", { text: gateReply.slice(0, 120) });
+            speakNarration(gateReply, "warm");
+            return;
+          }
 
           // 1. CONVERSATIONAL / QUESTION / EXPLANATION / GREETING RESPONSE
           const isSecurityBlock = data?.chatTitle === "Security Policy Notice";
@@ -997,28 +1118,10 @@ export function useWebSocket({ sessionId, userId, onMessage, onAudio }: UseWebSo
           return;
         }
 
-        // 2. ADAPTIVE MULTI-AGENT ROUTING (Tier 1: Direct Tweak, Tier 2: Feature Sprint, Tier 3: Full System Build)
+        // 2. ADAPTIVE MULTI-AGENT ROUTING
+        // Disabled fake client-side surgical tweak stub (`// Updated: ...`) — real edits and renames run via /api/chat
         const hasRealChatFiles = Array.isArray(chatData?.files) && chatData.files.length > 0;
-
-        const isDirectTweak =
-          !isExplicitBuildCommand &&
-          !hasRealChatFiles &&
-          (
-            lower.startsWith("change") ||
-            lower.startsWith("fix") ||
-            lower.startsWith("update") ||
-            lower.startsWith("tweak") ||
-            lower.startsWith("make the") ||
-            lower.startsWith("set the") ||
-            lower.startsWith("color") ||
-            lower.startsWith("padding") ||
-            lower.startsWith("font") ||
-            lower.startsWith("style") ||
-            lower.includes("typo") ||
-            lower.includes("rename") ||
-            lower.includes("bg-") ||
-            lower.includes("text-")
-          ) && !lower.includes("build") && !lower.includes("create") && !lower.includes("architecture");
+        const isDirectTweak = false;
 
         const isFeatureSprint =
           !isExplicitBuildCommand &&
@@ -1723,13 +1826,20 @@ test("Filters by status correctly", () => {
         }
 
         sessionHasProjectRef.current.add(requestSessionId);
+        if (cleanProjectTitle) {
+          activeProjectTitleBySessionRef.current[requestSessionId] = cleanProjectTitle;
+        }
 
+        const wasExplicitRename =
+          Boolean(chatData?.renamed) || chatData?.buildMode === "rename_project";
         const projectChatTitle =
-          (!isPlaceholderOrBadSessionName(chatData?.chatTitle) && chatData?.chatTitle) ||
-          generateChatTitle(text, cleanProjectTitle);
+          wasExplicitRename && cleanProjectTitle
+            ? cleanProjectTitle
+            : (!isPlaceholderOrBadSessionName(chatData?.chatTitle) && chatData?.chatTitle) ||
+              generateChatTitle(text, cleanProjectTitle);
         if (
           !isPlaceholderOrBadSessionName(projectChatTitle) &&
-          !namedSessionsRef.current.has(requestSessionId)
+          (wasExplicitRename || !namedSessionsRef.current.has(requestSessionId))
         ) {
           namedSessionsRef.current.add(requestSessionId);
           emit("session.renamed", { id: requestSessionId, name: projectChatTitle });

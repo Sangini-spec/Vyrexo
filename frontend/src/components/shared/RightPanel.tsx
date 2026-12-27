@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { authFetch } from "@/lib/access-control/client";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { AgentTimeline, type AgentStep } from "@/components/agents/AgentTimeline";
@@ -703,7 +704,7 @@ function CodeTab({
           ? Array.from(virtualFiles.values()).map((v) => ({ path: v.path, content: v.content }))
           : undefined;
 
-      const r = await fetch("/api/github/push", {
+      const r = await authFetch("/api/github/push", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -751,7 +752,7 @@ function CodeTab({
           ? Array.from(virtualFiles.values()).map((v) => ({ path: v.path, content: v.content }))
           : undefined;
 
-      const r = await fetch("/api/deploy", {
+      const r = await authFetch("/api/deploy", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

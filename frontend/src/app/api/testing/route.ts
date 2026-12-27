@@ -8,6 +8,7 @@ import {
 } from "@/lib/project-session-store";
 import { isBlockedLegacySessionId } from "@/lib/session-persistent-storage";
 import { recordCrossUserBlock, checkToolPermission } from "@/lib/security/governance";
+import { requireBuildAccess } from "@/lib/access-control/guard";
 import { getWorkspaceDir } from "@/lib/workspace-executor";
 import fs from "fs";
 import path from "path";
@@ -49,6 +50,10 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const buildGate = await requireBuildAccess(req, "/api/testing", "testing");
+  if (!buildGate.allowed) {
+    return buildGate.response;
+  }
   try {
     const body = await req.json().catch(() => ({}));
     const sessionId = ((body.sessionId || body.session) as string || "").trim();
@@ -67,6 +72,7 @@ export async function POST(req: NextRequest) {
     }
 
     checkToolPermission("claude-coding", "workspace_test", { sessionId, userId });
+    await buildGate.consumeQuota();
 
     // Resolve project details from store or disk
     const connectedProj = getSessionConnectedProject(sessionId, userId || undefined);

@@ -229,14 +229,238 @@ export function resolveSemanticSessionName(
     : "New Session";
 }
 
+export interface RenameIntentResult {
+  isRename: boolean;
+  fromName?: string;
+  toName?: string;
+  hasAdditionalChanges: boolean;
+}
+
+const NAME_BAD_TOKENS = new Set([
+  "a", "an", "the", "this", "that", "these", "those", "my", "our", "your", "its", "their", "it",
+  "new", "old", "same", "other", "another", "different", "existing", "current", "previous",
+  "app", "application", "project", "website", "web", "site", "page", "screen", "platform", "software",
+  "system", "tool", "product", "brand", "title", "name", "frontend", "backend", "component", "components",
+  "modern", "simple", "cool", "awesome", "interactive", "fast", "beautiful", "good", "great", "job",
+  "correctly", "something", "anything", "everything", "nothing", "instead", "here", "there", "now",
+  "just", "only", "very", "really", "actually", "basically", "literally", "definitely", "absolutely",
+  "idea", "ideas", "concept", "thought", "thoughts", "vision", "plan", "goal", "need", "want", "please",
+  "change", "changed", "changing", "rename", "renamed", "renaming", "update", "updated", "updating",
+  "modify", "edit", "replace", "switch", "turn", "call", "called", "calling", "from", "into", "onto",
+  "with", "for", "and", "but", "not", "yes", "okay", "sure", "hey", "rex", "rix", "hi", "hello",
+  "build", "built", "building", "make", "making", "create", "created", "creating", "develop", "code",
+  "look", "feel", "ui", "ux", "theme", "color", "colors", "style", "layout", "design", "logo",
+  "should", "could", "would", "will", "shall", "can", "may", "might", "must", "have", "has", "had",
+  "been", "being", "are", "was", "were", "does", "did", "doing", "going", "trying", "hoping", "thinking",
+  "looking", "starting", "start", "begin", "beginning", "already", "also", "still", "even", "ever",
+  "some", "more", "most", "many", "much", "such", "well", "better", "best", "like", "dont", "don",
+  "cant", "wont", "help", "show", "give", "take", "keep", "tell", "know", "understand", "expect",
+  "expecting", "able", "users", "user", "people", "person", "life", "day", "time", "things", "stuff",
+  "today", "short", "long", "answer", "expensive", "tough", "tired", "exhausted", "overwhelmed",
+  "stressed", "sad", "angry", "upset", "happy", "feeling", "feelings", "hard", "rough", "about",
+  "when", "what", "where", "why", "how", "who", "which", "seem", "seems", "knowing", "teammates",
+  "right", "because", "since", "while", "before", "after", "during", "until", "through", "work",
+  "working", "works", "element", "elements", "feature", "features", "section", "part", "whole", "entire",
+  "complete", "full", "shopping", "buy", "use", "using", "enhance", "improve", "redesign", "restyle",
+  "nice", "done", "one", "two", "first", "second", "third",
+]);
+
+/**
+ * Cleans a candidate product/brand name while preserving intentional casing and spacing
+ * (e.g., "BarbieLoves" stays "BarbieLoves", "Barbie Loves" stays "Barbie Loves").
+ */
+export function sanitizeProjectBrandName(raw: string): string {
+  if (!raw || typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/^["'`«“‘(\s]+|["'`»”’.,!?;:)\s]+$/g, "")
+    .replace(/\s+(?:instead|please|now|thanks|thank\s+you|for\s+me|right\s+now|in\s+the\s+app|everywhere|throughout)$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned || cleaned.length < 2 || cleaned.length > 36) return "";
+  if (NAME_BAD_TOKENS.has(cleaned.toLowerCase())) return "";
+  if (/^(?:a|an|the|my|our|this|that|it)\s+/i.test(cleaned)) {
+    const stripped = cleaned.replace(/^(?:a|an|the|my|our|this|that|it)\s+/i, "").trim();
+    if (stripped.length >= 2) return sanitizeProjectBrandName(stripped);
+    return "";
+  }
+  const words = cleaned.split(" ").filter(Boolean);
+  if (words.length > 4) return "";
+  if (words.every((w) => NAME_BAD_TOKENS.has(w.toLowerCase()))) return "";
+
+  return words
+    .map((w) => {
+      // Preserve intentional internal CamelCase / PascalCase like "BarbieLoves" or "FlowStateOS"
+      if (/[a-z][A-Z]/.test(w) || /^[A-Z]{2,5}$/.test(w)) {
+        return w.charAt(0).toUpperCase() + w.slice(1);
+      }
+      return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+    })
+    .join(" ")
+    .slice(0, 32)
+    .trim();
+}
+
+/**
+ * Detects explicit requests to rename an existing application/project.
+ * Handles natural phrasings such as:
+ * - "I need you to change the application name from BarbieShows to BarbieLoves"
+ * - "rename the app from X to Y"
+ * - "rename it to Y"
+ * - "change the app name to Y"
+ * - "call it Y instead"
+ * - "rebrand this as Y"
+ */
+export function detectExplicitRenameIntent(prompt: string): RenameIntentResult | null {
+  if (!prompt || typeof prompt !== "string") return null;
+  const clean = prompt.trim();
+  if (!clean) return null;
+
+  // Reject pure questions asking how/why to rename
+  if (
+    /^(?:how\s+(?:do|can|should)\s+i|why\s+did|what\s+if|should\s+i|would\s+it\s+be\s+better\s+to)\s+rename/i.test(
+      clean
+    ) &&
+    clean.includes("?")
+  ) {
+    return null;
+  }
+
+  let fromName: string | undefined;
+  let toName: string | undefined;
+  let matchedSpanEnd = -1;
+
+  // Pattern 1: "change/update/rename/switch (the) (app/application/project/brand/site/website) name from X to Y"
+  const fromToMatch = clean.match(
+    /\b(?:change|update|rename|switch|rebrand|replace|modify|set)\s+(?:the\s+|this\s+|my\s+|our\s+|its\s+)?(?:(?:app|application|project|product|brand|site|website|platform|software)\s+)?(?:name|title|brand(?:\s+name)?)\s+from\s+["'`“‘]?([A-Za-z0-9][A-Za-z0-9_\-\s&]{0,30}?)["'`”’]?\s+(?:to|into|as)\s+["'`“‘]?([A-Za-z0-9][A-Za-z0-9_\-\s&]{0,30}?)["'`”’]?(?=\s*(?:[.,!?;:\n]|$|\s+(?:and|but|also|then|plus|with|please|instead|everywhere|throughout|in\s+the|for\s+me|right\s+now)\b))/i
+  );
+
+  // Pattern 2: "rename (from) X to Y" (without the word "name")
+  const directRenameFromToMatch = !fromToMatch
+    ? clean.match(
+        /\brename\s+(?:the\s+(?:app|application|project|product|brand|site|website|platform)\s+)?(?:from\s+)?["'`“‘]?([A-Za-z0-9][A-Za-z0-9_\-\s&]{0,30}?)["'`”’]?\s+(?:to|into|as)\s+["'`“‘]?([A-Za-z0-9][A-Za-z0-9_\-\s&]{0,30}?)["'`”’]?(?=\s*(?:[.,!?;:\n]|$|\s+(?:and|but|also|then|plus|with|please|instead|everywhere|throughout|in\s+the|for\s+me|right\s+now)\b))/i
+      )
+    : null;
+
+  // Pattern 3: "change/update/set (the) (app/application/project/brand/site/website) name/title to Y"
+  const toOnlyMatch =
+    !fromToMatch && !directRenameFromToMatch
+      ? clean.match(
+          /\b(?:change|update|set|rename|rebrand|switch|make)\s+(?:the\s+|this\s+|my\s+|our\s+|its\s+)?(?:(?:app|application|project|product|brand|site|website|platform|software)\s+)?(?:name|title|brand(?:\s+name)?)\s+(?:to|as|into|=)\s+["'`“‘]?([A-Za-z0-9][A-Za-z0-9_\-\s&]{0,30}?)["'`”’]?(?=\s*(?:[.,!?;:\n]|$|\s+(?:and|but|also|then|plus|with|please|instead|everywhere|throughout|in\s+the|for\s+me|right\s+now)\b))/i
+        )
+      : null;
+
+  // Pattern 4: "rename (it|this|the app|the application|the project) to Y" or "call it Y instead"
+  const callOrRenameItMatch =
+    !fromToMatch && !directRenameFromToMatch && !toOnlyMatch
+      ? clean.match(
+          /\b(?:rename\s+(?:it|this|this\s+app|this\s+application|this\s+project|the\s+app|the\s+application|the\s+project|everything)|rebrand\s+(?:it|this|this\s+app|the\s+app|the\s+project)|call\s+(?:it|this|the\s+app|the\s+application|the\s+project))\s+(?:to|as|into)?\s*["'`“‘]?([A-Za-z0-9][A-Za-z0-9_\-\s&]{0,30}?)["'`”’]?(?=\s*(?:[.,!?;:\n]|$|\s+(?:and|but|also|then|plus|with|please|instead|everywhere|throughout|in\s+the|for\s+me|right\s+now)\b))/i
+        )
+      : null;
+
+  if (fromToMatch) {
+    const candFrom = sanitizeProjectBrandName(fromToMatch[1]);
+    const candTo = sanitizeProjectBrandName(fromToMatch[2]);
+    if (candTo) {
+      fromName = candFrom || undefined;
+      toName = candTo;
+      matchedSpanEnd = (fromToMatch.index ?? 0) + fromToMatch[0].length;
+    }
+  } else if (directRenameFromToMatch) {
+    const rawTarget = directRenameFromToMatch[1].trim().toLowerCase();
+    const isPronounRef = /^(it|this|that|app|the app|application|the application|project|the project|this app|this project|this application|brand|site|website|platform)$/i.test(rawTarget);
+    const candFrom = isPronounRef ? undefined : sanitizeProjectBrandName(directRenameFromToMatch[1]);
+    const candTo = sanitizeProjectBrandName(directRenameFromToMatch[2]);
+    if (candTo) {
+      fromName = candFrom || undefined;
+      toName = candTo;
+      matchedSpanEnd = (directRenameFromToMatch.index ?? 0) + directRenameFromToMatch[0].length;
+    }
+  } else if (toOnlyMatch) {
+    const candTo = sanitizeProjectBrandName(toOnlyMatch[1]);
+    if (candTo) {
+      toName = candTo;
+      matchedSpanEnd = (toOnlyMatch.index ?? 0) + toOnlyMatch[0].length;
+    }
+  } else if (callOrRenameItMatch) {
+    const candTo = sanitizeProjectBrandName(callOrRenameItMatch[1]);
+    if (candTo) {
+      toName = candTo;
+      matchedSpanEnd = (callOrRenameItMatch.index ?? 0) + callOrRenameItMatch[0].length;
+    }
+  }
+
+  if (!toName) return null;
+
+  // Determine whether the user also asked for extra UI/feature changes beyond renaming
+  const trailing = matchedSpanEnd >= 0 ? clean.slice(matchedSpanEnd) : "";
+  const leading =
+    fromToMatch?.index
+      ? clean.slice(0, fromToMatch.index)
+      : directRenameFromToMatch?.index
+      ? clean.slice(0, directRenameFromToMatch.index)
+      : toOnlyMatch?.index
+      ? clean.slice(0, toOnlyMatch.index)
+      : callOrRenameItMatch?.index
+      ? clean.slice(0, callOrRenameItMatch.index)
+      : "";
+  const surrounding = `${leading} ${trailing}`.trim();
+  const hasAdditionalChanges =
+    /\b(add|remove|delete|redesign|restyle|theme|color|colors|palette|font|layout|dark\s+mode|light\s+mode|button|buttons|navbar|header|footer|sidebar|section|page|feature|features|dashboard|modal|chart|graph|table|form|filter|search|animation|responsive|mobile|backend|api|database|login|auth|checkout|cart|fix|bug|error|broken|refactor|upgrade|expand|build|create|implement)\b/i.test(
+      surrounding
+    ) ||
+    clean.split(/[.!?\n]+/).filter((s) => s.trim().length > 25).length >= 2;
+
+  return {
+    isRename: true,
+    fromName,
+    toName,
+    hasAdditionalChanges,
+  };
+}
+
+/**
+ * Detects whether the user explicitly wants to discard the active project and build a brand-new one from scratch.
+ */
+export function hasExplicitNewProjectIntent(prompt: string): boolean {
+  if (!prompt || typeof prompt !== "string") return false;
+  return /\b(brand[\s-]+new\s+(app|application|project|website|platform|system|product)|completely\s+(new|different|separate)\s+(app|application|project|website|platform|system)|start\s+(over|fresh)\s+(with|from)\s+(a\s+)?(new|scratch|blank)|from\s+scratch\s+(as\s+a\s+)?(new|different|separate)|forget\s+(the\s+|this\s+)?(previous|current|existing|old)\s+(app|application|project)|discard\s+(the\s+|this\s+)?(previous|current|existing|old)\s+(app|application|project)|create\s+a\s+separate\s+(app|application|project)|different\s+project\s+altogether)\b/i.test(
+    prompt
+  );
+}
+
+/**
+ * Detects whether the prompt describes an iterative edit or enhancement on an existing workspace project.
+ */
+export function hasIterativeEditKeywords(prompt: string): boolean {
+  if (!prompt || typeof prompt !== "string") return false;
+  const trimmed = prompt.trim();
+  if (detectExplicitRenameIntent(trimmed)?.isRename) return true;
+  return (
+    /^\s*(?:(?:hey\s+rex|hi\s+rex|rex|please|just|now|can\s+you|could\s+you|would\s+you|i\s+want\s+you\s+to|i\s+need\s+you\s+to|i'd\s+like\s+you\s+to|we\s+need\s+to|we\s+should|let's|lets)\s+)*(add|modify|update|refactor|edit|remove|delete|fix|change|rename|rebrand|include|insert|implement|tweak|set|make|improve|enhance|expand|upgrade|extend|elevate|refine|redesign|restyle|polish|integrate|support|take|keep\s+working|continue\s+building|continue\s+working|iterate|work\s+on|use|switch|replace|adjust|move|reorder|swap|align|resize|animate|connect|hook\s+up|wire\s+up|enable|disable|turn)\b/i.test(
+      trimmed
+    ) ||
+    /\b(make\s+(the\s+|some\s+|these\s+)?changes?|instead\s+of|rather\s+than|already\s+built|existing\s+(app|application|project|ui|design|page|feature)|current\s+(app|application|project|ui|design|name|title|theme)|in\s+this\s+(app|application|project)|to\s+this\s+(app|application|project)|use\s+(some\s+)?(other|another|different|new|better|modern|dark|light)\s+(theme|ui|design|style|colors?|palette|layout|elements?|components?)|don'?t\s+like\s+the\s+(ui|design|theme|look|layout|style|colors?)|change\s+the\s+(ui|theme|design|style|layout|colors?|elements?|name|title|brand|text|heading|label|logo|font|spacing)|update\s+the\s+(ui|theme|design|style|layout|elements?|app|application|name|title|brand)|redesign\s+(the|it|this)|add\s+a?\s*features?|take\s+(it|this|the\s+project|the\s+app)\s+to|entire\s+product\s+level|full\s+product\s+level|product\s+level|improve\s+(the|this)\s+(project|app|application|ui|code)|keep\s+working\s+on\s+(it|this|that|the\s+project))\b/i.test(
+      trimmed
+    )
+  );
+}
+
 export function extractProjectName(
   prompt: string,
   history?: Array<{ role: string; content: string }>
 ): string {
-  if (!prompt || typeof prompt !== "string") return "ApexApp";
+  if (!prompt || typeof prompt !== "string") return "ApexStudio";
 
   const clean = prompt.trim();
   const lower = clean.toLowerCase();
+
+  // 0. Highest Priority: Explicit rename target (e.g. "change the application name from BarbieShows to BarbieLoves")
+  const renameIntent = detectExplicitRenameIntent(clean);
+  if (renameIntent?.isRename && renameIntent.toName) {
+    return renameIntent.toName;
+  }
+
   const historyText = (history || [])
     .filter((h) => !h.role || h.role === "user")
     .map((h) => h.content.toLowerCase())
@@ -266,34 +490,29 @@ export function extractProjectName(
 
   // 1. Explicit name patterns (e.g. called "X", named X, project name: X, app titled X)
   const explicitPatterns = [
-    /\b(?:called|named|name is|title is|titled|calling it|project name is|app name is)\s+["'«“]?([A-Za-z0-9][A-Za-z0-9_\-\s]{1,24}[A-Za-z0-9])["'»”]?/i,
-    /\b(?:project|app|platform|startup|product|system|tool)\s+:\s*["'«“]?([A-Za-z0-9][A-Za-z0-9_\-\s]{1,24}[A-Za-z0-9])["'»”]?/i,
+    /\b(?:called|named|name is|title is|titled|calling it|name it|project name is|app name is|application name is|brand name is)\s+["'«“‘]?([A-Za-z0-9][A-Za-z0-9_\-\s]{1,28}[A-Za-z0-9])["'»”’]?/i,
+    /\b(?:project|app|application|platform|startup|product|system|tool)\s*:\s*["'«“‘]?([A-Za-z0-9][A-Za-z0-9_\-\s]{1,28}[A-Za-z0-9])["'»”’]?/i,
   ];
 
   for (const pat of explicitPatterns) {
     const match = clean.match(pat);
     if (match && match[1]) {
-      const candidate = match[1].trim();
-      if (
-        !/^(a|an|the|this|my|our|new|modern|simple|cool|awesome|interactive|fast|beautiful|frontend|component|components|good|job|correctly)$/i.test(candidate) &&
-        !candidate.includes("where ") &&
-        !candidate.includes("that ") &&
-        !candidate.includes("with ") &&
-        !candidate.includes("and ") &&
-        candidate.split(/\s+/).length <= 3
-      ) {
-        return candidate
-          .split(/\s+/)
-          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-          .join("");
+      const rawCandidate = match[1]
+        .trim()
+        .split(/\b(?:where|that|which|with|and|for|to|from|in|on|so|because)\b/i)[0]
+        .trim();
+      const candidate = sanitizeProjectBrandName(rawCandidate);
+      if (candidate && candidate.split(/\s+/).length <= 3) {
+        return candidate;
       }
     }
   }
 
   // 2. Look for capitalized brand names in quotes (e.g. "BiteFlow", "WorkPulse")
-  const quotedMatch = clean.match(/["'“]([A-Z][A-Za-z0-9]{2,20})["'”]/);
+  const quotedMatch = clean.match(/["'“‘]([A-Z][A-Za-z0-9\s]{1,24})["'”’]/);
   if (quotedMatch && quotedMatch[1]) {
-    return quotedMatch[1];
+    const sanitized = sanitizeProjectBrandName(quotedMatch[1]);
+    if (sanitized) return sanitized;
   }
 
   // 3. Domain-specific intelligent inference based on the complete concept
@@ -372,25 +591,33 @@ export function extractProjectName(
     return "NexusDash";
   }
 
-  // Fallback: extract 1-2 prominent domain nouns (excluding generic UI/meta/change/emotional words)
+  // Fallback: extract 1-2 genuine domain nouns (strictly excluding filler words like "absolutely", "idea", "name", "rename", etc.)
   const words = clean
-    .replace(/[^\w\s]/g, "")
+    .replace(/[^\w\s]/g, " ")
     .split(/\s+/)
-    .filter(
-      (w) =>
-        w.length > 2 &&
-        !/^(just|now|start|working|work|build|built|make|create|develop|code|generate|implement|want|need|please|like|dont|don|not|some|other|another|different|theme|themes|element|elements|change|changes|update|updates|modify|redesign|improve|enhance|better|color|colors|style|layout|design|the|for|with|and|app|application|website|platform|software|system|tool|project|frontend|backend|component|components|good|great|job|done|correctly|nice|hey|rex|rix|can|you|could|would|should|this|that|into|from|use|using|shopping|buy|today|ideas|something|happy|short|answer|long|expensive|tough|tired|exhausted|overwhelmed|stressed|sad|angry|upset|feeling|feelings|feel|really|very|much|hard|rough|day|life|person|people|time|things|stuff|about|when|what|where|why|how|who|which|there|here|been|have|has|had|having|doing|going|being|seem|seems|think|thinking|know|knowing|understand|teammates|right)$/i.test(
-          w
-        )
-    );
+    .filter((w) => w.length > 2 && !NAME_BAD_TOKENS.has(w.toLowerCase()));
 
   if (words.length > 0) {
-    const word1 = words[0].charAt(0).toUpperCase() + words[0].slice(1).toLowerCase();
-    const word2 = words[1] ? words[1].charAt(0).toUpperCase() + words[1].slice(1).toLowerCase() : "Studio";
-    return `${word1}${word2}`.slice(0, 22);
+    const uniqueWords: string[] = [];
+    for (const w of words) {
+      const lw = w.toLowerCase();
+      if (!uniqueWords.some((u) => u.toLowerCase() === lw)) {
+        uniqueWords.push(w);
+      }
+      if (uniqueWords.length >= 2) break;
+    }
+    const word1 = /[a-z][A-Z]/.test(uniqueWords[0])
+      ? uniqueWords[0].charAt(0).toUpperCase() + uniqueWords[0].slice(1)
+      : uniqueWords[0].charAt(0).toUpperCase() + uniqueWords[0].slice(1).toLowerCase();
+    const word2 = uniqueWords[1]
+      ? /[a-z][A-Z]/.test(uniqueWords[1])
+        ? uniqueWords[1].charAt(0).toUpperCase() + uniqueWords[1].slice(1)
+        : uniqueWords[1].charAt(0).toUpperCase() + uniqueWords[1].slice(1).toLowerCase()
+      : "Studio";
+    return `${word1}${word2}`.slice(0, 24);
   }
 
-  return "NexusStudio";
+  return "ApexStudio";
 }
 
 /**
@@ -1101,33 +1328,29 @@ export function analyzeWholeSentenceSemantics(
     /\b(make\s+(the\s+|some\s+|these\s+|those\s+)?(changes|updates|edits|improvements|modifications)|apply\s+(the\s+|these\s+|those\s+)?(changes|updates)|implement\s+(the\s+|these\s+)?(changes|updates|features))\b/i,
     /\b(use\s+(some\s+|an?\s+)?(other|different|new|better|another|modern|light|dark|vibrant|colorful)\s+(theme|themes|color|colors|style|styles|layout|design|ui|elements?|components?))\b/i,
     /\b(don'?t\s+like\s+the\s+(ui|design|theme|color|colors|layout|look|style|buttons|components))\b/i,
-    /\b(change|update|modify|fix|tweak|set|improve|enhance|upgrade|redesign|restyle|overhaul|replace)\s+(the\s+|this\s+|my\s+|our\s+|its\s+)?(color|colors|font|padding|background|bg|text|size|style|styling|layout|title|button|buttons|nav|navbar|header|footer|margin|border|theme|ui|interface|design|elements|components|cards|look|appearance|app|application|project|todo|page|dashboard|store|code)\b/i,
-    /^\s*(add|modify|update|refactor|edit|improve|expand|upgrade|redesign)\s+(a\s+|an\s+|the\s+|some\s+|more\s+)?([a-z0-9\s_-]{2,40})\s+(to|in|into|on|for)\s+(the\s+|this\s+|my\s+)?(app|application|project|code|component|page|dashboard|store|tracker|calculator|todo|list|ui|src\/)/i,
-    /\b(modify|update|edit|refactor|improve|expand|upgrade|redesign)\s+(src\/components\/App\.tsx|App\.tsx|the\s+code|the\s+application|the\s+project|the\s+component|this\s+project|this\s+app|the\s+ui)\b/i,
+    /\b(change|update|modify|fix|tweak|set|improve|enhance|upgrade|redesign|restyle|overhaul|replace|rename|rebrand|adjust|move|reorder|swap|remove|delete)\s+(the\s+|this\s+|my\s+|our\s+|its\s+)?(color|colors|font|padding|background|bg|text|size|style|styling|layout|title|name|brand|brand\s+name|app\s+name|application\s+name|project\s+name|logo|heading|label|button|buttons|nav|navbar|header|footer|sidebar|margin|border|theme|ui|interface|design|elements|components|cards|look|appearance|app|application|project|todo|page|dashboard|store|code)\b/i,
+    /\b(rename\s+(?:it|this|the\s+app|the\s+application|the\s+project|[a-z0-9_-]+)\s+to\s+[a-z0-9_-]+|call\s+(?:it|this|the\s+app|the\s+application|the\s+project)\s+[a-z0-9_-]+)\b/i,
+    /^\s*(add|modify|update|refactor|edit|improve|expand|upgrade|redesign|rename|remove|delete)\s+(a\s+|an\s+|the\s+|some\s+|more\s+)?([a-z0-9\s_-]{2,40})\s+(to|in|into|on|for|from)\s+(the\s+|this\s+|my\s+|our\s+)?(app|application|project|code|component|page|dashboard|store|tracker|calculator|todo|list|ui|src\/)/i,
+    /\b(modify|update|edit|refactor|improve|expand|upgrade|redesign|rename|rebrand)\s+(src\/components\/App\.tsx|App\.tsx|the\s+code|the\s+application|the\s+project|the\s+component|this\s+project|this\s+app|the\s+ui)\b/i,
     /\b(take\s+(it|this|the\s+project|the\s+app)\s+to\s+(an?\s+)?(entire\s+|full\s+)?product\s+level)\b/i,
   ];
 
-  if (explicitBuildPatterns.some((p) => p.test(normalizedForBuildCheck))) {
+  if (
+    detectExplicitRenameIntent(candidateBuildText)?.isRename ||
+    explicitBuildPatterns.some((p) => p.test(normalizedForBuildCheck))
+  ) {
     return {
       intent: "EXECUTE_BUILD",
       isBuildTermination: false,
       isGuidanceOrQuestion: false,
       isPauseOrSilence: false,
       isAffirmativeBuildCommand: true,
-      reasoning: "Affirmative imperative command to build or modify software.",
+      reasoning: "Affirmative imperative command to build, rename, or modify software.",
     };
   }
 
   // Incremental edits when an active project exists in the session
-  if (
-    hasExistingProject &&
-    (/^\s*(?:(?:hey\s+rex|rex|please|just|now|can\s+you|could\s+you|i\s+want\s+you\s+to|let('s|s))\s+)*(add|modify|update|refactor|edit|remove|fix|change|include|insert|implement|improve|enhance|expand|upgrade|extend|elevate|refine|redesign|restyle|polish|integrate|support|iterate)\b/i.test(
-      normalizedForBuildCheck
-    ) ||
-      /\b(make\s+(the\s+|some\s+)?changes|add\s+(a\s+|some\s+|more\s+)?features?|improve\s+(the|this)\s+(project|app|application|ui|code|design)|enhance\s+(the|this)\s+(project|app|application|ui|design|quality)|other\s+theme|different\s+theme|new\s+theme)\b/i.test(
-        normalizedForBuildCheck
-      ))
-  ) {
+  if (hasExistingProject && hasIterativeEditKeywords(candidateBuildText)) {
     return {
       intent: "EXECUTE_BUILD",
       isBuildTermination: false,
@@ -1219,7 +1442,9 @@ const TITLE_STOP_WORDS = new Set([
   "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very",
   "just", "build", "make", "create", "want", "need", "like", "please", "code", "app", "application",
   "good", "great", "job", "work", "already", "also", "let", "see", "think", "tell", "don", "done",
-  "correctly", "frontend", "component", "components", "hey", "rex", "hello", "hi", "start", "building"
+  "correctly", "frontend", "component", "components", "hey", "rex", "hello", "hi", "start", "building",
+  "name", "rename", "change", "update", "absolutely", "actually", "basically", "literally", "idea", "ideas",
+  "really", "definitely", "totally", "instead", "existing", "current", "project"
 ]);
 
 /**

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { requireBuildAccess } from "@/lib/access-control/guard";
 
 export async function GET() {
   const token = process.env.GITHUB_TOKEN;
@@ -43,6 +44,10 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
+  const buildGate = await requireBuildAccess(request, "/api/github/status", "github");
+  if (!buildGate.allowed) {
+    return buildGate.response;
+  }
   try {
     const body = await request.json();
     const token = body.token ? body.token.trim() : "";

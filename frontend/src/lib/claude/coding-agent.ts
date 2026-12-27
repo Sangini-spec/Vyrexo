@@ -384,11 +384,18 @@ function parseFilesJsonFromClaudeResponse(rawText: string): Array<{ path: string
  * Synthesizes or incrementally updates a software application using Anthropic Claude Sonnet 5.5 (`claude-sonnet-5-5`).
  * Uses focused context and adheres to the 20,000 output token ceiling.
  */
+export interface ClaudeSynthesisOptions {
+  buildMode?: "new_build" | "iterate_existing" | "rename_project";
+  renameFrom?: string;
+  renameTo?: string;
+}
+
 export async function synthesizeProjectWithClaude(
   prompt: string,
   title: string,
   history?: Array<{ role: string; content: string }>,
-  existingFiles?: Array<{ path: string; content: string }>
+  existingFiles?: Array<{ path: string; content: string }>,
+  options?: ClaudeSynthesisOptions
 ): Promise<ClaudeSynthesisResult> {
   const apiKey = getServerAnthropicApiKey();
   if (!apiKey) {
@@ -402,20 +409,27 @@ export async function synthesizeProjectWithClaude(
   }
 
   const spec = extractProjectSpecification(prompt, history);
-  const effectiveTitle = title || spec.projectName;
+  const effectiveTitle = options?.renameTo || title || spec.projectName;
   const slug =
     effectiveTitle
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "") || "project";
 
-  // Keep conversation context comprehensive (last 10 turns) so iterative requirements are fully retained
+  // Keep conversation context comprehensive (last 20 turns, bounded total budget) so iterative & multi-turn requirements are fully retained
+  const historyLines: string[] = [];
+  let totalHistChars = 0;
+  const recentTurns = (history || []).slice(-20);
+  for (let i = recentTurns.length - 1; i >= 0; i--) {
+    const h = recentTurns[i];
+    const line = `${(h.role || "user").toUpperCase()}: ${(h.content || "").slice(0, 1200)}`;
+    if (totalHistChars + line.length > 14000 && historyLines.length >= 4) break;
+    historyLines.unshift(line);
+    totalHistChars += line.length;
+  }
   const historyContext =
-    history && history.length > 0
-      ? `\nRECENT CONVERSATION & ITERATION HISTORY:\n${history
-          .slice(-10)
-          .map((h) => `${h.role.toUpperCase()}: ${h.content.slice(0, 900)}`)
-          .join("\n")}\n`
+    historyLines.length > 0
+      ? `\nFULL CONVERSATION & ITERATION MEMORY (oldest to newest):\n${historyLines.join("\n")}\n`
       : "";
 
   // Check if modifying/evolving an existing workspace application
@@ -428,34 +442,43 @@ export async function synthesizeProjectWithClaude(
   if (hasExistingApp && existingFiles) {
     const focusedFiles = existingFiles
       .filter((f) =>
-        ["src/components/App.tsx", "src/types/index.ts", "tests/app.test.ts", "package.json"].includes(f.path)
+        ["src/components/App.tsx", "src/types/index.ts", "tests/app.test.ts", "package.json", "README.md"].includes(f.path)
       )
       .map((f) => `### Existing File: ${f.path}\n\`\`\`\n${f.content.slice(0, 32000)}\n\`\`\``)
       .join("\n\n");
 
     if (focusedFiles) {
       existingWorkspaceSection = `\nEXISTING WORKSPACE CODEBASE (Active Project in Sandbox):\n${focusedFiles}\n`;
+      const renameClause =
+        options?.buildMode === "rename_project" && options?.renameTo
+          ? `\n- **EXPLICIT RENAME REQUEST**: The user wants to rename this existing application${options.renameFrom ? ` from "${options.renameFrom}"` : ""} to "${options.renameTo}". Update every visible brand name, header, title, logo text, package.json name, README heading, and test reference to "${options.renameTo}" while keeping ALL existing functionality and layout intact (unless the user also asked for extra edits below).`
+          : "";
+
       iterativeModeDirective = `
-ITERATIVE MODIFICATION & ARCHITECTURE EVOLUTION DIRECTIVE:
-- An active application already exists in this workspace (shown above).
-- Carefully inspect what the user is requesting in their latest message:
-  1. IF THE USER IS REQUESTING A UI / LAYOUT / THEME / DESIGN OVERHAUL (e.g., "I don't like the UI", "use a different layout or theme", "make the changes", "redesign", "make it look like an enterprise app"):
-     - Re-architect the layout structure, navigation paradigm, color palette, typography, and component hierarchy in "src/components/App.tsx" to genuinely match the user's vision!
-     - Never fall back to a repetitive template. Choose the layout structure that best fits what the user asked for (e.g., left-sidebar enterprise workbench, split-pane studio, dense data grid, full-canvas tool, or editorial storefront).
-     - Ensure every single interactive feature works end-to-end with real React state.
-  2. IF THE USER IS REQUESTING NEW FEATURES, ENTERPRISE MODULES, FUNCTIONAL CHANGES, OR BUG FIXES:
-     - Preserve existing working domain state from "src/components/App.tsx" and seamlessly integrate the newly requested modules, workflows, controls, views, or fixes.`;
+ITERATIVE MODIFICATION & ARCHITECTURE EVOLUTION DIRECTIVE (CRITICAL):
+- An active application ALREADY EXISTS in this workspace (shown above).
+- DO NOT discard the existing app or rebuild an unrelated project from scratch!${renameClause}
+- Read EVERY sentence of the user's latest paragraph together with the full conversation memory above:
+  1. IF THE USER IS REQUESTING A RENAME, BRANDING CHANGE, TEXT EDIT, BUG FIX, OR TARGETED TWEAK:
+     - Modify the existing files in place with minimal, surgical changes. Keep the existing app's architecture, features, data models, and styling intact.
+  2. IF THE USER IS REQUESTING A UI / LAYOUT / THEME / DESIGN OVERHAUL (e.g., "I don't like the UI", "use a different layout or theme", "redesign"):
+     - Re-architect the layout structure, palette, typography, and component hierarchy in "src/components/App.tsx" while preserving working domain features and user data flows.
+  3. IF THE USER IS REQUESTING NEW FEATURES OR ENHANCEMENTS:
+     - Preserve existing working domain state and seamlessly integrate EVERY requested feature, workflow, control, and constraint from the user's full paragraph.
+  4. Keep the application name "${effectiveTitle}" consistent across headers, titles, package.json, tests, and README.md.`;
     }
   }
 
   const systemPrompt = `You are Vyrexo's Principal Software Architect & Coding Agent powered by Anthropic Claude Sonnet 5.5 (${CLAUDE_CODING_MODEL}).
-Your role is to dynamically architect and implement complete, bespoke, production-grade React (TypeScript) applications — ranging from focused consumer tools and interactive simulations to complex, multi-module enterprise systems — together with executable unit tests.
+Your role is to dynamically architect, build, and iteratively evolve complete, bespoke, production-grade React (TypeScript) applications — carefully understanding the user's ENTIRE multi-sentence prompt and full conversation memory before changing a single line of code.
 
 USER REQUEST & PROJECT CONTEXT:
 - Application Title: "${effectiveTitle}"
+- Build Mode: "${options?.buildMode || (hasExistingApp ? "iterate_existing" : "new_build")}"
 - Detected Domain / Category: "${spec.projectType}"
 - Core Objective: ${spec.purpose}
 - User-Specified Features & Requirements: ${[...spec.coreFeatures, ...spec.functionalRequirements].join("; ")}
+- FULL-PARAGRAPH COMPREHENSION RULE: Before writing code, synthesize every sentence, detail, aesthetic preference, user flow, and constraint from the user's prompt AND earlier turns in the conversation memory. Do NOT latch onto only the first sentence.
 ${historyContext}${existingWorkspaceSection}${iterativeModeDirective}
 
 DYNAMIC ARCHITECTURE & ANTI-COOKIE-CUTTER MANDATE (CRITICAL):
