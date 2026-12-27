@@ -326,6 +326,44 @@ function checkClientFastPath(rawText: string, username?: string): FastPathRespon
  * Uses contiguous phrase / n-gram matching (never unordered bag-of-words) and
  * never suppresses explicit user interruption, stop, or build-termination commands.
  */
+function levenshteinShort(a: string, b: string): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > 2) return 3;
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j];
+      dp[j] =
+        a[i - 1] === b[j - 1]
+          ? prev
+          : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[b.length];
+}
+
+function fuzzyWordInSet(word: string, aiWords: string[], aiWordsSet: Set<string>): boolean {
+  if (aiWordsSet.has(word)) return true;
+  if (word.length < 4) return false;
+  const maxDist = word.length >= 7 ? 2 : 1;
+  for (const w of aiWords) {
+    if (w.length < 4) continue;
+    if (word.length >= 5 && w.length >= 5 && w.slice(0, 4) === word.slice(0, 4)) return true;
+    if (levenshteinShort(word, w) <= maxDist) return true;
+  }
+  return false;
+}
+
+const ECHO_IGNORE_COMMON_WORDS = new Set([
+  "the", "and", "for", "that", "this", "with", "you", "your", "have", "will",
+  "are", "was", "but", "not", "can", "from", "just", "all", "one", "out",
+  "now", "get", "let", "its", "it", "to", "of", "in", "on", "is", "be", "as",
+  "at", "or", "an", "we", "i", "my", "me", "so", "do", "if",
+]);
+
 function checkIsSelfEcho(
   userText: string,
   recentAiUtterances: Array<{ text: string; time: number }>,
@@ -335,88 +373,84 @@ function checkIsSelfEcho(
   const cleanInput = userText.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
   if (!cleanInput) return false;
 
-  // Never block an explicit stop, pause, build-termination, continuation, redirect, or wake-word greeting
-  if (
-    isStopPhrase(cleanInput) ||
-    /^(?:hey|hi|hello|yo|ok|okay|oh|sup|dear)?\s*rex$/i.test(cleanInput)
-  ) {
-    return false;
-  }
-
-  const inputWords = cleanInput.split(/\s+/).filter((w) => w.length > 1);
+  const allWords = cleanInput.split(/\s+/).filter(Boolean);
+  const inputWords = allWords.filter((w) => w.length > 1);
   if (inputWords.length === 0) return false;
 
-  // Only exempt specific conversational user request/barge-in openers (never general words like "as", "well", "but", "we", "i actually" that Rex speaks in his own replies)
-  const startsWithExplicitUserOpener =
-    /^(can\s+you|could\s+you|would\s+you|will\s+you|what\s+if|what\s+about|how\s+can|how\s+do|tell\s+me|show\s+me|let\s+me|i\s+want|i\s+need|i\s+don'?t|i\s+do\s+not|no\s+i|no\s+rex|wait\s+a|hold\s+on)\b/i.test(
+  // Standalone short wake words or bare hard-stop commands (<= 3 words) are ALWAYS allowed unless verbatim multi-word echo.
+  const isShortWake =
+    allWords.length <= 3 &&
+    /^(?:(?:hey|hi|hello|yo|ok|okay|oh|sup|dear|excuse\s+me)\s+)?rex$/i.test(cleanInput);
+  const isShortBareHardStop =
+    allWords.length <= 3 &&
+    /^(?:(?:hey|hi|hello|ok|okay|please|rex)\s+)*(stop|pause|wait|cancel|shut\s+up|be\s+quiet|hush|shush)(?:\s+(?:rex|please|now|it|talking|speaking))?$/i.test(
       cleanInput
     );
-  if (startsWithExplicitUserOpener && inputWords.length < 4) {
+
+  if (isShortWake) {
     return false;
   }
 
   const now = Date.now();
-  const maxAgeMs = isRexSpeakingNow ? 60000 : 25000;
+  const maxAgeMs = isRexSpeakingNow ? 90000 : 30000;
 
-  // Words that a user legitimately says as a 1-word reply or wake command (never treat as echo unless Rex is mid-sentence)
-  const legitimateSingleWordUserReplies = new Set([
-    "rex",
-    "hey",
-    "hi",
-    "hello",
-    "stop",
-    "pause",
-    "wait",
-    "cancel",
-    "yes",
-    "yeah",
-    "yep",
-    "no",
-    "nope",
-    "okay",
-    "ok",
-    "sure",
-  ]);
+  // Exact standalone 1-word commands the user legitimately speaks directly
+  const hardCommandWords = new Set(["rex", "stop", "pause", "wait", "cancel"]);
+  const softReplyWords = new Set(["yes", "yeah", "yep", "no", "nope", "okay", "ok", "sure", "hi", "hey", "hello"]);
+
+  if (isShortBareHardStop && allWords.length === 1 && hardCommandWords.has(allWords[0])) {
+    return false;
+  }
 
   for (const { text: aiText, time } of recentAiUtterances) {
     const ageMs = now - time;
     if (ageMs > maxAgeMs) continue;
     const cleanAi = aiText.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
     if (!cleanAi) continue;
-    const aiWordsSet = new Set(cleanAi.split(/\s+/).filter((w) => w.length > 1));
 
-    // 0. 1-word or 2-word speaker echo check (e.g. "Looking", "Absolutely", "into today" picked up from Rex's own speech):
-    // Only match 2-word fragments when they appear as a contiguous phrase in Rex's speech (never unordered bag-of-words,
-    // which previously misclassified the first 2 words of a user's barge-in sentence as echo!).
-    if ((isRexSpeakingNow || ageMs < 10000) && inputWords.length <= 2 && !startsWithExplicitUserOpener) {
+    // Even a short 2-3 word stop phrase is echo if that exact multi-word phrase appears verbatim in Rex's active speech!
+    if (isShortBareHardStop) {
+      if (allWords.length >= 2 && cleanAi.includes(cleanInput)) {
+        return true;
+      }
+      continue;
+    }
+
+    const aiWordsList = cleanAi.split(/\s+/).filter((w) => w.length > 1);
+    const aiWordsSet = new Set(aiWordsList);
+
+    // 0. While Rex is actively speaking or immediately after (speaker bleed window):
+    //    - 1-word non-command fragments are nearly always speaker bleed
+    //    - 2-3 word fragments with a contiguous match OR any matching content word (fuzzy) are speaker bleed
+    if (isRexSpeakingNow || ageMs < 10000) {
       if (inputWords.length === 1) {
         const w = inputWords[0];
-        if (!legitimateSingleWordUserReplies.has(w) && aiWordsSet.has(w) && w.length >= 4) {
-          return true;
-        }
-        if (aiWordsSet.has(w) && (isRexSpeakingNow || ageMs < 6000) && w.length >= 6) {
-          return true;
-        }
-      } else if (inputWords.length === 2) {
-        if (cleanAi.includes(cleanInput)) {
-          return true;
+        if (hardCommandWords.has(w)) return false;
+        if (isRexSpeakingNow && !softReplyWords.has(w)) return true;
+        if (!softReplyWords.has(w) && fuzzyWordInSet(w, aiWordsList, aiWordsSet)) return true;
+        if (aiWordsSet.has(w) && w.length >= 5) return true;
+      } else if (inputWords.length <= 3) {
+        if (cleanAi.includes(cleanInput)) return true;
+        const contentWords = inputWords.filter((w) => w.length >= 4 && !ECHO_IGNORE_COMMON_WORDS.has(w));
+        if (contentWords.length > 0) {
+          let fuzzyHits = 0;
+          for (const w of contentWords) {
+            if (fuzzyWordInSet(w, aiWordsList, aiWordsSet)) fuzzyHits++;
+          }
+          if (fuzzyHits >= Math.max(1, Math.ceil(contentWords.length * 0.5))) {
+            return true;
+          }
         }
       }
     }
 
-    // 1. Direct contiguous substring check:
-    if (isRexSpeakingNow && !startsWithExplicitUserOpener && inputWords.length >= 2 && cleanInput.length >= 6 && cleanAi.includes(cleanInput)) {
-      return true;
-    }
-    if (
-      (inputWords.length >= 3 || (inputWords.length >= 2 && !startsWithExplicitUserOpener && cleanInput.length >= 8)) &&
-      cleanAi.includes(cleanInput)
-    ) {
+    // 1. Direct contiguous substring check
+    if (inputWords.length >= 2 && cleanInput.length >= 6 && cleanAi.includes(cleanInput)) {
       return true;
     }
 
-    // 2. Contiguous 2-word bigram overlap check (catches phonetic ASR mishearings like "Typing into today" from Rex's "diving into today"):
-    if (inputWords.length >= 3 && !startsWithExplicitUserOpener) {
+    // 2. Contiguous 2-word bigram overlap check
+    if (inputWords.length >= 3) {
       let matchingBigrams = 0;
       const totalBigrams = inputWords.length - 1;
       for (let i = 0; i < totalBigrams; i++) {
@@ -426,21 +460,22 @@ function checkIsSelfEcho(
         }
       }
       if (
-        matchingBigrams / totalBigrams >= 0.65 ||
-        ((isRexSpeakingNow || ageMs < 8000) && inputWords.length <= 4 && matchingBigrams >= 1)
+        matchingBigrams / totalBigrams >= 0.45 ||
+        ((isRexSpeakingNow || ageMs < 12000) && matchingBigrams >= 1)
       ) {
         return true;
       }
 
-      // 3. High-confidence word-level overlap check for 3-5 word fragments during Rex's speech:
-      if ((isRexSpeakingNow || ageMs < 8000) && inputWords.length <= 5) {
-        let matchingWords = 0;
-        for (const w of inputWords) {
-          if (aiWordsSet.has(w)) matchingWords++;
-        }
-        if (matchingWords / inputWords.length >= 0.8) {
-          return true;
-        }
+      // 3. Fuzzy token overlap check (catches phonetic ASR mishearings of Rex's own voice on open speakers!)
+      const checkTokens = inputWords.filter((w) => !ECHO_IGNORE_COMMON_WORDS.has(w));
+      const pool = checkTokens.length >= 2 ? checkTokens : inputWords;
+      let fuzzyMatches = 0;
+      for (const w of pool) {
+        if (fuzzyWordInSet(w, aiWordsList, aiWordsSet)) fuzzyMatches++;
+      }
+      const threshold = isRexSpeakingNow || ageMs < 12000 ? 0.45 : 0.6;
+      if (pool.length > 0 && fuzzyMatches / pool.length >= threshold) {
+        return true;
       }
     }
   }
@@ -1135,12 +1170,13 @@ export default function App() {
   const isBuildingRef = useRef(false);
   const lastBuildInterruptedTimeRef = useRef(0);
   const isSynthesizingVoiceRef = useRef(false);
+  const isBrowserSpeakingRef = useRef(false);
   const recordAiSpeech = useCallback((text: string) => {
     if (!text || !text.trim()) return;
     recentAiSpeechRef.current = [
       { text: text.trim(), time: Date.now() },
-      ...recentAiSpeechRef.current.filter((item) => Date.now() - item.time < 60000),
-    ].slice(0, 15);
+      ...recentAiSpeechRef.current.filter((item) => Date.now() - item.time < 90000),
+    ].slice(0, 20);
   }, []);
 
   // The orb must reflect REALITY: drive it off actual playback.
@@ -1161,8 +1197,10 @@ export default function App() {
       return;
     }
     if (!wasPlayingRef.current) return; // never started; nothing to reset
+    // Stamp end time immediately when playback stops so the acoustic echo cooldown starts without a 600ms blind spot
+    lastRexSpeechEndTimeRef.current = Date.now();
     const t = setTimeout(() => {
-      if (isPlayingRef.current || isSynthesizingVoiceRef.current) return; // next utterance already started or preparing
+      if (isPlayingRef.current || isSynthesizingVoiceRef.current || isBrowserSpeakingRef.current) return; // next utterance already started or preparing
       wasPlayingRef.current = false;
       if (voiceListeningRef.current && Date.now() - lastSpokenBargeInTimeRef.current < 5000) {
         // User barged in — stay in LISTENING mode so we capture their entire spoken response!
@@ -1193,6 +1231,7 @@ export default function App() {
       unifiedVoiceAbortRef.current = null;
     }
     isSynthesizingVoiceRef.current = false;
+    isBrowserSpeakingRef.current = false;
     wasPlayingRef.current = false;
     isPlayingRef.current = false;
     speakingRef.current = false;
@@ -1331,16 +1370,24 @@ export default function App() {
         const fallbackSpokenText = (msg.payload?.text as string) || pendingRexRef.current || "";
         const fallbackEmotion = (msg.payload?.emotion as EmotionTone) || "warm";
         const isBrowserFallback = Boolean(msg.payload?.browserFallback);
+        if (fallbackSpokenText.trim()) {
+          recordAiSpeech(fallbackSpokenText);
+        }
         if (!isBrowserFallback) {
           beginUtterance(() => {
             if (fallbackSpokenText && !audioMutedRef.current) {
+              isBrowserSpeakingRef.current = true;
               setOrbState("speaking");
               speakHumanizedText(
                 fallbackSpokenText,
                 { voice: "adam", speed: "normal", emotion: fallbackEmotion },
                 {
-                  onStart: () => setOrbState("speaking"),
+                  onStart: () => {
+                    isBrowserSpeakingRef.current = true;
+                    setOrbState("speaking");
+                  },
                   onEnd: () => {
+                    isBrowserSpeakingRef.current = false;
                     lastRexSpeechEndTimeRef.current = Date.now();
                     setOrbState(
                       isBuildingRef.current
@@ -1694,19 +1741,28 @@ export default function App() {
       const effectiveEmotion: EmotionTone =
         (emotion as EmotionTone) || detectEmotionFromContext(userPrompt || spokenText, spokenText);
       setActiveEmotion(effectiveEmotion);
+      if (spokenText.trim()) {
+        recordAiSpeech(spokenText);
+      }
       isSynthesizingVoiceRef.current = true;
 
       const triggerBrowserFallback = () => {
         if (audioMutedRef.current) return;
+        isBrowserSpeakingRef.current = true;
         setOrbState("speaking");
         speakHumanizedText(
           spokenText,
           { voice: currentVoice, speed: currentSpeed, emotion: effectiveEmotion },
           {
             onStart: () => {
-              if (!audioMutedRef.current) setOrbState("speaking");
+              if (!audioMutedRef.current) {
+                isBrowserSpeakingRef.current = true;
+                setOrbState("speaking");
+              }
             },
             onEnd: () => {
+              isBrowserSpeakingRef.current = false;
+              lastRexSpeechEndTimeRef.current = Date.now();
               if (
                 audioMutedRef.current ||
                 Date.now() - lastSpokenBargeInTimeRef.current < 5000
@@ -1714,7 +1770,6 @@ export default function App() {
                 setOrbState("listening");
                 return;
               }
-              lastRexSpeechEndTimeRef.current = Date.now();
               setOrbState(voiceListeningRef.current ? "listening" : "idle");
             },
           }
@@ -1774,7 +1829,7 @@ export default function App() {
       isSynthesizingVoiceRef.current = false;
       triggerBrowserFallback();
     },
-    [unmuteAudio, beginUtterance, pushChunk, endUtterance, user]
+    [unmuteAudio, beginUtterance, pushChunk, endUtterance, user, recordAiSpeech]
   );
 
   // Voice synthesis is now driven by the backend (Edge-TTS streamed over WebSocket).
@@ -1790,31 +1845,44 @@ export default function App() {
     playActiveListeningHum();
   }, []);
 
+  const getIsAiSpeakingSync = useCallback(() => {
+    return (
+      !audioMutedRef.current &&
+      (isPlayingRef.current ||
+        isBrowserSpeakingRef.current ||
+        speakingRef.current ||
+        wasPlayingRef.current ||
+        isSynthesizingVoiceRef.current)
+    );
+  }, []);
+
   const handleCheckSelfEcho = useCallback((candidateText: string) => {
     const speakingOrRecent =
       isPlayingRef.current ||
+      isBrowserSpeakingRef.current ||
       speakingRef.current ||
       wasPlayingRef.current ||
       isSynthesizingVoiceRef.current ||
-      Date.now() - lastRexSpeechEndTimeRef.current < 3000;
+      Date.now() - lastRexSpeechEndTimeRef.current < 3500;
     return checkIsSelfEcho(candidateText, recentAiSpeechRef.current, speakingOrRecent);
   }, []);
 
-  // ── Voice: wake word "Rex" + continuous conversation + phrase-independent barge-in ────────
+  // ── Voice: wake word "Rex" + continuous conversation + verified user-only barge-in ────────
   const handleVoiceTranscript = useCallback(
     (text: string, isFinal: boolean) => {
       const normalizedLive = normalizeSpokenTranscript(text, { isInterim: !isFinal });
-      setTranscript(normalizedLive);
       const raw = normalizedLive.trim();
       if (!raw) return;
 
       const rexSpeakingNow =
-        audioIsPlaying ||
-        isPlayingRef.current ||
-        speakingRef.current ||
-        wasPlayingRef.current ||
-        isSynthesizingVoiceRef.current;
-      const inRecentEchoWindow = rexSpeakingNow || Date.now() - lastRexSpeechEndTimeRef.current < 2500;
+        !audioMutedRef.current &&
+        (audioIsPlaying ||
+          isPlayingRef.current ||
+          isBrowserSpeakingRef.current ||
+          speakingRef.current ||
+          wasPlayingRef.current ||
+          isSynthesizingVoiceRef.current);
+      const inRecentEchoWindow = rexSpeakingNow || Date.now() - lastRexSpeechEndTimeRef.current < 2600;
 
       // Only extract a user interrupt from a speaker-bleed buffer when Rex is actively speaking or in echo window,
       // OR when the entire phrase is a bare stop/pause command — NEVER slice a user's normal multi-sentence conversation!
@@ -1822,45 +1890,70 @@ export default function App() {
       const shouldUseExtracted =
         extracted.matched &&
         (extracted.isBareSilence ||
-          inRecentEchoWindow ||
-          checkIsSelfEcho(
-            raw.slice(0, Math.max(0, raw.toLowerCase().lastIndexOf(extracted.extractedText.toLowerCase()))),
-            recentAiSpeechRef.current,
-            true
-          ));
+          (inRecentEchoWindow &&
+            checkIsSelfEcho(
+              raw.slice(0, Math.max(0, raw.toLowerCase().lastIndexOf(extracted.extractedText.toLowerCase()))),
+              recentAiSpeechRef.current,
+              true
+            )));
       const effectiveRaw = shouldUseExtracted ? extracted.extractedText : raw;
       const lower = effectiveRaw.toLowerCase().replace(/[.!?,]/g, "").trim();
-      const isStop = shouldUseExtracted || isStopPhrase(lower);
-      const isBareStop = isPureBareStop(lower);
+      const spokenWordCount = lower.split(/\s+/).filter((w) => w.length > 0).length;
+
+      const isStandaloneBareStop = spokenWordCount >= 1 && spokenWordCount <= 4 && isPureBareStop(lower);
+      const isEcho = checkIsSelfEcho(effectiveRaw, recentAiSpeechRef.current, inRecentEchoWindow);
+
+      // 0. STRICT self-echo suppression BEFORE any interrupt/stop handling (never let Rex interrupt himself!)
+      if (isEcho) {
+        console.debug("[voice] Suppressing self-echo transcript matching Rex's speech:", effectiveRaw);
+        if (isFinal) setTranscript("");
+        return;
+      }
+
+      // 1. Suppress stray single-word noise fragments in the post-speech acoustic drain window
+      const now = Date.now();
+      const timeSinceRexSpoke = now - lastRexSpeechEndTimeRef.current;
+      const hasExplicitWake = /\b(hey|hello|hi|ok|okay)\s+rex\b/i.test(effectiveRaw) || /^rex$/i.test(lower);
       const wasBuildingRecently =
         isBuildingRef.current || Date.now() - lastBuildInterruptedTimeRef.current < 6000;
       const isBuildTermination = isBuildTerminationCommand(effectiveRaw, wasBuildingRecently);
 
-      const isEcho =
-        !isBareStop &&
+      if (
+        inRecentEchoWindow &&
+        !isStandaloneBareStop &&
+        !hasExplicitWake &&
         !isBuildTermination &&
-        checkIsSelfEcho(effectiveRaw, recentAiSpeechRef.current, inRecentEchoWindow);
-      const spokenWordCount = lower.split(/\s+/).filter((w) => w.length > 1).length;
+        spokenWordCount < 2
+      ) {
+        console.debug("[voice] Suppressing 1-word fragment in echo window:", effectiveRaw);
+        if (isFinal) setTranscript("");
+        return;
+      }
 
+      setTranscript(normalizedLive);
+
+      const isStop = isStandaloneBareStop || isStopPhrase(lower);
+      const isBareStop = isStandaloneBareStop;
       const rexTalkingOrWorking = rexSpeakingNow || isBuildingRef.current;
 
-      const startsWithExplicitUserBargeLead =
-        /^(no\b|nope\b|nah\b|wait\b|hold\b|stop\b|pause\b|please\b|listen\b|hey\b|hi\b|hello\b|ok\b|okay\b|rex\b|actually\b|but\b|so\b|well\b|can\s+you\b|could\s+you\b|would\s+you\b|what\b|why\b|how\b|tell\s+me\b|let\s+me\b|i\s+want\b|i\s+need\b|i\s+think\b|i\s+have\b|i\s+don'?t\b|never\s*mind\b)/i.test(
+      // Only allow explicit, deliberate user interrupt commands on INTERIM transcripts while Rex is speaking
+      // (never generic words like "so", "but", "well" or 2-3 slightly misheard words of Rex's own voice).
+      const isExplicitInterimInterrupt =
+        isBareStop ||
+        isBuildTermination ||
+        (spokenWordCount >= 2 &&
+          spokenWordCount <= 8 &&
+          /\b(?:hey|hi|hello|ok|okay|excuse\s+me)\s+rex\b/i.test(lower)) ||
+        /^(?:(?:hey|hi|hello|rex|no|please)\s*,?\s*)*(stop\s+(?:talking|speaking|building|coding|working|it|now|rex|please)|pause\s+(?:it|now|rex|please)|wait\s+(?:a\s+(?:second|minute|moment)|rex)|hold\s+on(?:\s+a\s+(?:second|minute|moment)|\s+rex)?|hang\s+on|cancel\s+(?:that|this|the\s+build|it)|never\s*mind|shut\s+up|be\s+quiet|terminate\s+(?:the\s+)?build|don'?t\s+build)\b/i.test(
           lower
         );
 
-      // Smooth instant barge-in: 3+ non-echo words, or 2+ words starting with a conversational opener, or any stop/pause phrase
       const isNaturalUserBargeIn =
-        !isEcho &&
-        (isStop ||
-          isBareStop ||
-          isBuildTermination ||
-          spokenWordCount >= 3 ||
-          (spokenWordCount >= 2 && startsWithExplicitUserBargeLead));
+        isExplicitInterimInterrupt || (isFinal && spokenWordCount >= 4);
 
       // ── BARGE-IN (Interim) ────────────────────────────────────────────────
       if (!isFinal) {
-        if ((rexTalkingOrWorking || isBareStop) && isNaturalUserBargeIn) {
+        if ((rexTalkingOrWorking || isBareStop) && isExplicitInterimInterrupt) {
           muteAudio();
           clearPendingRex();
           if (isBuildingRef.current && (isStop || isBuildTermination)) {
@@ -1871,6 +1964,7 @@ export default function App() {
             isBuildingRef.current = false;
           }
           isSynthesizingVoiceRef.current = false;
+          isBrowserSpeakingRef.current = false;
           try { window.speechSynthesis.cancel(); } catch {}
           sendMessage({ type: "execution.interrupt", payload: {} });
           if (!isBareStop) {
@@ -1891,7 +1985,7 @@ export default function App() {
       }
 
       // ── FINAL transcript ──────────────────────────────────────────────────
-      // 1. Explicit or semantic stop, silence, build termination, withdrawal, or conversational barge-in
+      // 1. Verified non-echo stop, silence, build termination, or clear multi-word barge-in
       if (isStop || isBareStop || isBuildTermination || (rexSpeakingNow && isNaturalUserBargeIn)) {
         muteAudio();
         clearPendingRex();
@@ -1903,6 +1997,7 @@ export default function App() {
           isBuildingRef.current = false;
         }
         isSynthesizingVoiceRef.current = false;
+        isBrowserSpeakingRef.current = false;
         try { window.speechSynthesis.cancel(); } catch {}
         sendMessage({ type: "execution.interrupt", payload: {} });
 
@@ -1919,18 +2014,8 @@ export default function App() {
         }
       }
 
-      // 2. Contiguous self-echo check: Did the mic pick up Rex's own speech?
-      if (isEcho) {
-        console.debug("[voice] Suppressing self-echo transcript matching Rex's recent speech:", effectiveRaw);
-        setTranscript("");
-        return;
-      }
-
-      // 3. Suppress single-word noise fragments in the 1800ms post-speech hardware drain window
-      const now = Date.now();
-      const timeSinceRexSpoke = now - lastRexSpeechEndTimeRef.current;
-      const hasExplicitWake = /\b(hey|hello|hi|ok|okay)\s+rex\b/i.test(effectiveRaw) || /\brex\b/i.test(effectiveRaw);
-      if (timeSinceRexSpoke < 1800 && !hasExplicitWake && !isStop && !isBuildTermination && spokenWordCount < 2) {
+      // 2. Post-speech cooldown guard for short non-command fragments
+      if (timeSinceRexSpoke < 2600 && !hasExplicitWake && !isStop && !isBuildTermination && spokenWordCount < 2) {
         console.debug("[voice] Suppressing 1-word fragment in echo cooldown:", effectiveRaw);
         setTranscript("");
         return;
@@ -2052,10 +2137,12 @@ export default function App() {
     onInterrupt: handleSpokenInterrupt,
     onBackchannel: handleBackchannel,
     isSelfEcho: handleCheckSelfEcho,
+    getIsAiSpeaking: getIsAiSpeakingSync,
     isAiSpeaking:
       !audioMutedRef.current &&
       (audioIsPlaying ||
         isPlayingRef.current ||
+        isBrowserSpeakingRef.current ||
         orbState === "speaking" ||
         wasPlayingRef.current ||
         isSynthesizingVoiceRef.current),

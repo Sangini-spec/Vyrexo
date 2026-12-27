@@ -424,7 +424,7 @@ export function detectExplicitRenameIntent(prompt: string): RenameIntentResult |
  */
 export function hasExplicitNewProjectIntent(prompt: string): boolean {
   if (!prompt || typeof prompt !== "string") return false;
-  return /\b(brand[\s-]+new\s+(app|application|project|website|platform|system|product)|completely\s+(new|different|separate)\s+(app|application|project|website|platform|system)|start\s+(over|fresh)\s+(with|from)\s+(a\s+)?(new|scratch|blank)|from\s+scratch\s+(as\s+a\s+)?(new|different|separate)|forget\s+(the\s+|this\s+)?(previous|current|existing|old)\s+(app|application|project)|discard\s+(the\s+|this\s+)?(previous|current|existing|old)\s+(app|application|project)|create\s+a\s+separate\s+(app|application|project)|different\s+project\s+altogether)\b/i.test(
+  return /\b(brand[\s-]+new\s+(?:[a-z0-9-]+\s+){0,4}(app|application|project|website|platform|system|product)|completely\s+(new|different|separate)\s+(?:[a-z0-9-]+\s+){0,4}(app|application|project|website|platform|system)|start\s+(over|fresh)\s+(with|from)\s+(a\s+)?(new|scratch|blank)|from\s+scratch\s+(as\s+a\s+)?(new|different|separate)|forget\s+(the\s+|this\s+)?(previous|current|existing|old)\s+(app|application|project)|discard\s+(the\s+|this\s+)?(previous|current|existing|old)\s+(app|application|project)|create\s+a\s+separate\s+(?:[a-z0-9-]+\s+){0,4}(app|application|project)|different\s+project\s+altogether)\b/i.test(
     prompt
   );
 }

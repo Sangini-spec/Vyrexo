@@ -72,6 +72,7 @@ interface UseVoiceOptions {
   onBackchannel?: (reason: "barge_in" | "listening_hum") => void;
   isSelfEcho?: (text: string) => boolean;
   isAiSpeaking?: boolean;
+  getIsAiSpeaking?: () => boolean;
 }
 
 /**
@@ -90,6 +91,7 @@ export function useVoice({
   onBackchannel,
   isSelfEcho,
   isAiSpeaking = false,
+  getIsAiSpeaking,
 }: UseVoiceOptions) {
   const [mode, setMode] = useState<VoiceMode>("idle");
   const [hasPermission, setHasPermission] = useState<boolean>(false);
@@ -110,6 +112,7 @@ export function useVoice({
   const lastActivityRef = useRef<number>(0);
   const restartRef = useRef<(fresh?: boolean) => void>(() => {});
   const isAiSpeakingRef = useRef(isAiSpeaking);
+  const getIsAiSpeakingRef = useRef(getIsAiSpeaking);
   const lastAiSpeechEndTimeRef = useRef<number>(0);
   const wasAiSpeakingRef = useRef<boolean>(isAiSpeaking);
   const lastInterruptTimeRef = useRef<number>(0);
@@ -160,6 +163,10 @@ export function useVoice({
     isSelfEchoRef.current = isSelfEcho;
   }, [isSelfEcho]);
 
+  useEffect(() => {
+    getIsAiSpeakingRef.current = getIsAiSpeaking;
+  }, [getIsAiSpeaking]);
+
   // Audio Stream & Analyser references
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -177,7 +184,13 @@ export function useVoice({
   const commitFallbackAudioRef = useRef<() => void>(() => {});
   const resetActiveInactivityTimerRef = useRef<() => void>(() => {});
 
-  const ECHO_COOLDOWN_MS = 650;
+  // Keep echo cooldown wide enough to absorb laptop speaker reverb + Chrome ASR finalization delay
+  const ECHO_COOLDOWN_MS = 2200;
+
+  const isCurrentlySpeakingSync = useCallback((): boolean => {
+    if (Date.now() - lastInterruptTimeRef.current < 450) return false;
+    return Boolean(isAiSpeakingRef.current || getIsAiSpeakingRef.current?.());
+  }, []);
 
   useEffect(() => {
     // Only ignore a stale isAiSpeaking=true within 500ms of an interrupt while muteAudio flushes.
@@ -194,12 +207,20 @@ export function useVoice({
     if (isAiSpeaking) {
       lastInterruptTimeRef.current = 0;
       consumeCurrentRecognitionBuffer();
+      recordedChunksRef.current = [];
+      fallbackSpeakingDetectedRef.current = false;
       if (turnSilenceTimerRef.current) {
         clearTimeout(turnSilenceTimerRef.current);
         turnSilenceTimerRef.current = null;
       }
+      if (fallbackSilenceTimerRef.current) {
+        clearTimeout(fallbackSilenceTimerRef.current);
+        fallbackSilenceTimerRef.current = null;
+      }
     } else if (wasAiSpeakingRef.current && !isAiSpeaking) {
       lastAiSpeechEndTimeRef.current = Date.now();
+      recordedChunksRef.current = [];
+      fallbackSpeakingDetectedRef.current = false;
       // Only clear recognition buffer if Rex finished speaking naturally (NOT when user just barged in!)
       if (timeSinceInterrupt > 4000) {
         consumeCurrentRecognitionBuffer();
@@ -377,9 +398,11 @@ export function useVoice({
         // Voice activity detection for:
         // 1) Browsers using server fallback, OR
         // 2) Soft-spoken wake words ("Hi Rex" / "Rex") in waiting_for_wake mode when Chrome's native SpeechRecognition ignores quiet speech!
+        const inEchoCooldownMeter = Date.now() - lastAiSpeechEndTimeRef.current < ECHO_COOLDOWN_MS;
         const shouldMonitorVoiceActivity =
           modeRef.current !== "idle" &&
-          !isAiSpeakingRef.current &&
+          !isCurrentlySpeakingSync() &&
+          !inEchoCooldownMeter &&
           (useServerFallbackRef.current || modeRef.current === "waiting_for_wake");
 
         if (shouldMonitorVoiceActivity) {
@@ -412,11 +435,15 @@ export function useVoice({
       console.warn("[voice] audio meter setup warning:", err);
       return stream;
     }
-  }, []);
+  }, [isCurrentlySpeakingSync]);
 
   // ── Server-side Gemini Audio Transcription Fallback ────────────
   const commitFallbackAudio = useCallback(async () => {
     if (isTranscribingRef.current || recordedChunksRef.current.length === 0) return;
+    if (isCurrentlySpeakingSync() || Date.now() - lastAiSpeechEndTimeRef.current < ECHO_COOLDOWN_MS) {
+      recordedChunksRef.current = [];
+      return;
+    }
     const recorder = mediaRecorderRef.current;
     if (!recorder) return;
 
@@ -450,26 +477,34 @@ export function useVoice({
           const rawTranscript = (data.text || "").trim();
           const transcript = normalizeSpokenTranscript(rawTranscript, { isInterim: false });
 
-          if (transcript) {
-            if (modeRef.current === "waiting_for_wake") {
-              if (matchWakeWord(transcript)) {
-                setMode("active_conversation");
-                modeRef.current = "active_conversation";
-                onActivatedRef.current();
-                const cmd = stripWake(transcript);
-                if (cmd) {
-                  onTranscriptRef.current(normalizeSpokenTranscript(cmd, { isInterim: false }), true);
-                } else {
-                  onTranscriptRef.current("Hey Rex", true);
-                }
-              }
-            } else if (modeRef.current === "active_conversation") {
+          // Drop any fallback transcript that arrived during or echoes Rex's speech
+          if (
+            !transcript ||
+            isCurrentlySpeakingSync() ||
+            Date.now() - lastAiSpeechEndTimeRef.current < ECHO_COOLDOWN_MS ||
+            isSelfEchoRef.current?.(transcript)
+          ) {
+            return;
+          }
+
+          if (modeRef.current === "waiting_for_wake") {
+            if (matchWakeWord(transcript)) {
+              setMode("active_conversation");
+              modeRef.current = "active_conversation";
+              onActivatedRef.current();
               const cmd = stripWake(transcript);
-              if (!cmd && matchWakeWord(transcript)) {
-                onTranscriptRef.current("Hey Rex", true);
+              if (cmd) {
+                onTranscriptRef.current(normalizeSpokenTranscript(cmd, { isInterim: false }), true);
               } else {
-                onTranscriptRef.current(transcript, true);
+                onTranscriptRef.current("Hey Rex", true);
               }
+            }
+          } else if (modeRef.current === "active_conversation") {
+            const cmd = stripWake(transcript);
+            if (!cmd && matchWakeWord(transcript)) {
+              onTranscriptRef.current("Hey Rex", true);
+            } else {
+              onTranscriptRef.current(transcript, true);
             }
           }
         } catch (e) {
@@ -482,7 +517,7 @@ export function useVoice({
     } catch {
       isTranscribingRef.current = false;
     }
-  }, []);
+  }, [isCurrentlySpeakingSync]);
 
   useEffect(() => {
     commitFallbackAudioRef.current = commitFallbackAudio;
@@ -509,6 +544,12 @@ export function useVoice({
         if (e.data && e.data.size > 0) {
           if (!headerChunkRef.current) {
             headerChunkRef.current = e.data;
+            return;
+          }
+          // Never record Rex's own speaker output into the fallback transcription queue
+          if (isCurrentlySpeakingSync() || Date.now() - lastAiSpeechEndTimeRef.current < ECHO_COOLDOWN_MS) {
+            recordedChunksRef.current = [];
+            return;
           }
           recordedChunksRef.current.push(e.data);
           // Keep a rolling buffer of latest ~8 seconds while preserving headerChunkRef separately
@@ -523,7 +564,7 @@ export function useVoice({
     } catch (e) {
       console.warn("[voice] mediaRecorder init warning:", e);
     }
-  }, []);
+  }, [isCurrentlySpeakingSync]);
 
   // ── Web Speech API Recognition Builder ──────────────────────────
   const buildRecognition = useCallback(() => {
@@ -562,10 +603,10 @@ export function useVoice({
       const now = Date.now();
       lastActivityRef.current = now;
       lastRecognitionResultTimeRef.current = now;
-      // Only suppress speaking flag for 350ms right after an interrupt while audio player mutes;
-      // as soon as Rex speaks a new response, speaking=true so consecutive barge-ins always work!
-      const inActiveBargeIn = now - lastInterruptTimeRef.current < 350;
-      const speaking = !inActiveBargeIn && isAiSpeakingRef.current;
+      // Only suppress speaking flag for 400ms right after a verified user interrupt while audio player mutes;
+      // as soon as Rex speaks a new response, speaking=true synchronously (no React render race!).
+      const inActiveBargeIn = now - lastInterruptTimeRef.current < 400;
+      const speaking = !inActiveBargeIn && isCurrentlySpeakingSync();
       const inEchoCooldown =
         !inActiveBargeIn && now - lastAiSpeechEndTimeRef.current < ECHO_COOLDOWN_MS;
       const isEchoWindow = speaking || inEchoCooldown;
@@ -586,15 +627,15 @@ export function useVoice({
         const rawPrevBleedLen = bleedPrefixLengthRef.current[i] || 0;
         const prevBleedLen = rawPrevBleedLen <= rawTranscript.length ? rawPrevBleedLen : 0;
 
-        // Inspect secondary ASR hypotheses (alternatives 1..4) for soft-spoken wake words or stop/pause commands
+        // Inspect secondary ASR hypotheses ONLY for clear standalone wake words when waiting for wake,
+        // or standalone explicit stop/pause commands (<= 4 words) that are NOT echo of Rex's own speech.
         const altCount = resultItem?.length || 1;
         if (altCount > 1) {
           const primarySlice = rawTranscript.slice(prevBleedLen).trim();
           const primaryNorm = normalizeSpokenTranscript(primarySlice, { isInterim: !isFinalResult });
+          const primaryWords = primaryNorm.split(/\s+/).filter(Boolean).length;
           const primaryHasStop =
-            isBareStopCommand(primaryNorm) ||
-            matchInterrupt(primaryNorm) ||
-            extractUserInterruptFromBuffer(rawTranscript).matched;
+            primaryWords <= 4 && (isBareStopCommand(primaryNorm) || matchInterrupt(primaryNorm));
           const primaryHasWake = matchWakeWord(primaryNorm);
 
           if (!primaryHasStop && !primaryHasWake) {
@@ -602,19 +643,20 @@ export function useVoice({
               const altText: string = (resultItem[a]?.transcript || "").trim();
               if (!altText) continue;
               const altNorm = normalizeSpokenTranscript(altText, { isInterim: !isFinalResult });
-              // If Rex is speaking (or in active conversation) and an alternative is an explicit stop/pause command:
+              const altWords = altNorm.split(/\s+/).filter(Boolean).length;
+              const altIsEcho = isSelfEchoRef.current ? isSelfEchoRef.current(altNorm) : false;
               if (
-                isBareStopCommand(altNorm) ||
-                (isEchoWindow &&
-                  (extractUserInterruptFromBuffer(altNorm).matched ||
-                    /\b(stop\s+rex|rex\s+stop|pause\s+rex|rex\s+pause|please\s+stop|please\s+pause)\b/i.test(
+                !altIsEcho &&
+                altWords <= 4 &&
+                (isBareStopCommand(altNorm) ||
+                  (isEchoWindow &&
+                    /\b(stop\s+rex|rex\s+stop|pause\s+rex|rex\s+pause|please\s+stop|please\s+pause|wait\s+rex|hold\s+on\s+rex)\b/i.test(
                       altNorm
                     )))
               ) {
                 rawTranscript = altText;
                 break;
               }
-              // If waiting for wake word and an alternative clearly contains "Rex" / "Hey Rex":
               if (modeRef.current === "waiting_for_wake" && !isEchoWindow && matchWakeWord(altNorm)) {
                 rawTranscript = altText;
                 break;
@@ -624,68 +666,65 @@ export function useVoice({
         }
 
         if (isEchoWindow && !alreadyInterruptedInResult) {
-          // Check newly added delta after any speaker bleed, slice from prevBleedLen, AND full rawTranscript
-          // (checking full rawTranscript ensures Chrome's interim revisions never slice off "stop" or "please")
           const deltaSlice = rawTranscript.slice(prevBleedLen).trim();
-          const extractedFromSlice = extractUserInterruptFromBuffer(rawTranscript.slice(prevBleedLen));
-          const extractedFromFullRaw = extractUserInterruptFromBuffer(rawTranscript);
-          const extractedFromFull = extractedFromSlice.matched
-            ? extractedFromSlice
-            : extractedFromFullRaw;
-          const extractedFromDelta = extractUserInterruptFromBuffer(deltaSlice);
-          const isDeltaSelfEcho = isSelfEchoRef.current ? isSelfEchoRef.current(deltaSlice) : false;
-          const deltaWords = deltaSlice
+          if (!deltaSlice) continue;
+
+          const deltaNorm = normalizeSpokenTranscript(deltaSlice, { isInterim: !isFinalResult });
+          const deltaWords = deltaNorm
             .replace(/[^\w\s']/g, " ")
             .trim()
             .split(/\s+/)
-            .filter((w) => w.length > 1);
-          const startsWithExplicitUserBargeLead =
-            /^(no\b|nope\b|nah\b|wait\b|hold\b|stop\b|pause\b|please\b|listen\b|hey\b|hi\b|hello\b|ok\b|okay\b|rex\b|rix\b|ricks\b|actually\b|but\b|so\b|well\b|can\s+you\b|could\s+you\b|would\s+you\b|what\b|why\b|how\b|where\b|when\b|who\b|tell\s+me\b|let\s+me\b|i\s+want\b|i\s+need\b|i\s+think\b|i\s+have\b|i\s+don'?t\b|never\s*mind\b)/i.test(
-              deltaSlice
+            .filter((w) => w.length > 0);
+          const isDeltaSelfEcho = isSelfEchoRef.current ? isSelfEchoRef.current(deltaNorm) : false;
+
+          // Strictly suppress anything that matches Rex's own active or recent speech — even if it contains words like "stop", "wait", "but", or "actually"!
+          if (isDeltaSelfEcho) {
+            if (isFinalResult) {
+              bleedPrefixLengthRef.current[i] = rawTranscript.length;
+            }
+            continue;
+          }
+
+          // Allow genuine user interruptions while Rex is speaking ONLY when clearly NOT self-echo:
+          // 1) Standalone explicit bare stop/pause command (<= 4 words: "stop", "stop rex", "pause", "wait", "hold on", "cancel", "shut up")
+          const isStandaloneHardStop =
+            deltaWords.length >= 1 &&
+            deltaWords.length <= 4 &&
+            isBareStopCommand(deltaNorm);
+
+          // 2) Direct explicit wake/address command ("hey rex", "hi rex", "hello rex", "ok rex", "excuse me rex")
+          const isDirectWakeAddress =
+            deltaWords.length >= 2 &&
+            deltaWords.length <= 5 &&
+            /\b(?:hey|hi|hello|ok|okay|excuse\s+me)\s+(?:rex|rix|ricks)\b/i.test(deltaNorm);
+
+          // 3) Explicit multi-word interrupt command at the start ("stop talking", "stop building", "wait a second", "hold on", "cancel that", "never mind")
+          const isExplicitCommandInterrupt =
+            deltaWords.length >= 2 &&
+            deltaWords.length <= 8 &&
+            /^(?:(?:hey|hi|hello|rex|no|please)\s*,?\s*)*(stop\s+(?:talking|speaking|building|coding|working|it|now|rex|please)|pause\s+(?:it|now|rex|please)|wait\s+(?:a\s+(?:second|minute|moment)|rex)|hold\s+on(?:\s+a\s+(?:second|minute|moment)|\s+rex)?|hang\s+on|cancel\s+(?:that|this|the\s+build|it)|never\s*mind|shut\s+up|be\s+quiet|terminate\s+(?:the\s+)?build|don'?t\s+build)\b/i.test(
+              deltaNorm
             );
 
-          if (extractedFromDelta.matched || matchInterrupt(deltaSlice)) {
-            resultInterruptedRef.current[i] = true;
-            detectedBargeInThisEvent = true;
-            const userPortion = extractedFromDelta.matched ? extractedFromDelta.extractedText : deltaSlice;
-            const matchIdx = rawTranscript.toLowerCase().lastIndexOf(userPortion.toLowerCase());
-            if (matchIdx >= 0) {
-              bleedPrefixLengthRef.current[i] = matchIdx;
-            } else {
-              bleedPrefixLengthRef.current[i] = prevBleedLen;
-            }
-            const cleanChunk = rawTranscript.slice(bleedPrefixLengthRef.current[i] ?? prevBleedLen);
-            if (isFinalResult) finalText += cleanChunk;
-            else interimText += cleanChunk;
-          } else if (extractedFromFull.matched) {
-            resultInterruptedRef.current[i] = true;
-            detectedBargeInThisEvent = true;
-            const matchIdx = rawTranscript.toLowerCase().lastIndexOf(extractedFromFull.extractedText.toLowerCase());
-            bleedPrefixLengthRef.current[i] = matchIdx >= 0 ? matchIdx : prevBleedLen;
-            const cleanChunk = rawTranscript.slice(bleedPrefixLengthRef.current[i]);
-            if (isFinalResult) finalText += cleanChunk;
-            else interimText += cleanChunk;
-          } else if (matchWakeWord(deltaSlice)) {
-            resultInterruptedRef.current[i] = true;
-            detectedBargeInThisEvent = true;
-            bleedPrefixLengthRef.current[i] = prevBleedLen;
-            if (isFinalResult) finalText += deltaSlice;
-            else interimText += deltaSlice;
-          } else if (
-            !isDeltaSelfEcho &&
-            (deltaWords.length >= 2 || (deltaWords.length >= 1 && startsWithExplicitUserBargeLead))
+          // 4) Clear multi-word non-echo user sentence (only on FINAL result with 4+ non-echo words,
+          // so 2-3 slightly misheard words of Rex's own voice on open speakers can NEVER interrupt him!)
+          const isClearFinalUserSentence =
+            isFinalResult && deltaWords.length >= 4 && !isSelfEchoRef.current?.(rawTranscript);
+
+          if (
+            isStandaloneHardStop ||
+            isDirectWakeAddress ||
+            isExplicitCommandInterrupt ||
+            isClearFinalUserSentence
           ) {
-            // Smooth Phrase-Independent Barge-In:
-            // Triggers as soon as the user speaks 2+ non-echo words or a 1+ word conversational opener/question/wake word.
             resultInterruptedRef.current[i] = true;
             detectedBargeInThisEvent = true;
             bleedPrefixLengthRef.current[i] = prevBleedLen;
             const cleanChunk = rawTranscript.slice(prevBleedLen);
             if (isFinalResult) finalText += cleanChunk;
             else interimText += cleanChunk;
-          } else if (isFinalResult && isDeltaSelfEcho) {
-            // ONLY advance bleed offset when a FINAL result is verified speaker echo!
-            // Never advance bleedPrefixLengthRef on interim results, which previously ate the user's opening words 2 words at a time!
+          } else if (isFinalResult) {
+            // Unverified short fragment while Rex is speaking/cooling down: consume so it never leaks as the next user turn!
             bleedPrefixLengthRef.current[i] = rawTranscript.length;
           }
         } else {
@@ -707,21 +746,28 @@ export function useVoice({
         interimText = normalizeSpokenTranscript(interimText, { isInterim: true });
       }
 
+      // If Rex was speaking or cooling down and no verified non-echo barge-in occurred, drop silently!
+      if (isEchoWindow && !detectedBargeInThisEvent) {
+        return;
+      }
+
       const currentMode = modeRef.current;
       const spokenInterim = interimText.toLowerCase();
       const spokenFinal = finalText.toLowerCase();
 
-      // Check if the utterance (or extracted interrupt) is a bare stop/pause command ("stop Rex", "please stop", "please pause", "pause")
+      // Check if the utterance is a standalone bare stop/pause command ("stop Rex", "please stop", "please pause", "pause")
       const candidateUtterance = (finalText || interimText).trim();
-      const extractedCandidate = extractUserInterruptFromBuffer(candidateUtterance);
-      const effectiveCandidate = extractedCandidate.matched
-        ? extractedCandidate.extractedText
-        : candidateUtterance;
+      const candidateWords = candidateUtterance.split(/\s+/).filter(Boolean).length;
+      const candidateIsEcho =
+        Boolean(candidateUtterance) &&
+        Boolean(isSelfEchoRef.current?.(candidateUtterance));
       const isImmediateBareStop =
-        Boolean(effectiveCandidate) && isBareStopCommand(effectiveCandidate);
+        Boolean(candidateUtterance) &&
+        !candidateIsEcho &&
+        candidateWords <= 4 &&
+        isBareStopCommand(candidateUtterance);
 
-      // Immediate unconditional fast-path for bare stop/pause commands ("Stop Rex", "Pause Rex", "Please stop"):
-      // Works in ANY mode so there is never a dead zone!
+      // Immediate fast-path for verified non-echo standalone bare stop/pause commands:
       if (isImmediateBareStop) {
         if (turnSilenceTimerRef.current) {
           clearTimeout(turnSilenceTimerRef.current);
@@ -736,17 +782,8 @@ export function useVoice({
         modeRef.current = "waiting_for_wake";
         activatedThisUtteranceRef.current = false;
         onInterruptRef.current?.();
-        onTranscriptRef.current(effectiveCandidate, true);
+        onTranscriptRef.current(candidateUtterance, true);
         return;
-      }
-
-      // If Rex was speaking and no barge-in was detected in the delta/buffer, ignore the speaker bleed
-      if (isEchoWindow && !detectedBargeInThisEvent) {
-        const isInterruptFallback = matchInterrupt(spokenFinal) || matchInterrupt(spokenInterim);
-        if (!isInterruptFallback) {
-          return;
-        }
-        detectedBargeInThisEvent = true;
       }
 
       if (detectedBargeInThisEvent) {
@@ -829,9 +866,13 @@ export function useVoice({
           return;
         }
 
-        // 2. Check instant stop or continuation/withdrawal/redirect phrases ONLY if AI is currently speaking
-        const isImmediateStop = matchInterrupt(spokenFinal) || matchInterrupt(spokenInterim);
-        if (isImmediateStop && isAiSpeakingRef.current && !detectedBargeInThisEvent) {
+        // 2. Check instant stop ONLY when AI is speaking AND transcript is verified NOT self-echo
+        const candidateStop = (spokenFinal || spokenInterim).trim();
+        const isImmediateStop =
+          Boolean(candidateStop) &&
+          matchInterrupt(candidateStop) &&
+          !isSelfEchoRef.current?.(candidateStop);
+        if (isImmediateStop && isCurrentlySpeakingSync() && !detectedBargeInThisEvent) {
           if (Date.now() - lastInterruptTimeRef.current > 600) {
             lastInterruptTimeRef.current = Date.now();
             isAiSpeakingRef.current = false;
@@ -1015,7 +1056,7 @@ export function useVoice({
     };
 
     return recognition;
-  }, [consumeCurrentRecognitionBuffer]);
+  }, [consumeCurrentRecognitionBuffer, isCurrentlySpeakingSync]);
 
   const startRecognition = useCallback((fresh = false) => {
     if (modeRef.current === "idle") return;
